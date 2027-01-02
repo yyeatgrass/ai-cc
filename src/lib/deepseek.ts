@@ -1,10 +1,18 @@
-import type { CaptionMode } from '../types/protocol';
+import type { CaptionMode, ExtensionSettings } from '../types/protocol';
 import {
   DEEPSEEK_API_URL,
   DEEPSEEK_MODEL,
   getLanguagePromptName,
   getSourceLanguagePromptName,
+  getVisionProviderPreset,
 } from './constants';
+import {
+  extractPartialJsonStringField,
+  isEventStreamResponse,
+  readOpenAiChatStream,
+  shouldRetryWithoutStream,
+} from './sse';
+import { hasUsableVisionConfig, isLocalVisionEndpoint } from './vision';
 
 export interface DeepSeekProcessInput {
   rawText: string;
@@ -13,9 +21,15 @@ export interface DeepSeekProcessInput {
   targetLanguage: string;
   sourceLanguage?: string;
   recentContext?: string[];
+  stream?: boolean;
+  onPartial?: (partialText: string) => void;
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   endpoint?: string;
+  model?: string;
+  providerLabel?: string;
+  allowEmptyKey?: boolean;
 }
 
 export interface DeepSeekProcessResult {
@@ -23,6 +37,14 @@ export interface DeepSeekProcessResult {
   translated: string;
   isFallback: boolean;
   note?: string;
+}
+
+export interface ResolvedTextTranslator {
+  apiKey: string;
+  endpoint: string;
+  model: string;
+  providerLabel: string;
+  allowEmptyKey: boolean;
 }
 
 interface DeepSeekChatCompletionResponse {
@@ -36,6 +58,41 @@ interface DeepSeekChatCompletionResponse {
   };
 }
 
+/**
+ * Resolves the unified configured API provider for Native CC text-only translation.
+ */
+export function resolveNativeCcTranslator(
+  settings: Pick<
+    ExtensionSettings,
+    'visionProvider' | 'visionApiKey' | 'visionEndpoint' | 'visionModel'
+  >,
+): ResolvedTextTranslator {
+  const presetLabel =
+    settings.visionProvider === 'custom'
+      ? 'API'
+      : getVisionProviderPreset(settings.visionProvider).label;
+
+  const visionCheck = hasUsableVisionConfig(settings);
+  if (visionCheck.ok) {
+    const endpoint = settings.visionEndpoint.trim();
+    return {
+      apiKey: settings.visionApiKey.trim(),
+      endpoint,
+      model: settings.visionModel.trim(),
+      providerLabel: presetLabel,
+      allowEmptyKey: isLocalVisionEndpoint(endpoint),
+    };
+  }
+
+  return {
+    apiKey: '',
+    endpoint: settings.visionEndpoint.trim() || DEEPSEEK_API_URL,
+    model: settings.visionModel.trim() || DEEPSEEK_MODEL,
+    providerLabel: presetLabel,
+    allowEmptyKey: false,
+  };
+}
+
 export function buildDeepSeekSystemPrompt(
   mode: CaptionMode,
   targetLanguage: string,
@@ -46,16 +103,15 @@ export function buildDeepSeekSystemPrompt(
   const sourceCode = sourceLanguage?.trim();
   const sourceHint =
     sourceName && sourceCode
-      ? `The source language is ${sourceName} (${sourceCode}).`
+      ? `Source language: ${sourceName} (${sourceCode}).`
       : undefined;
 
   if (mode === 'cleanup_only') {
     return [
-      'You are a real-time closed-caption editor.',
+      'Real-time closed-caption editor.',
       sourceHint,
-      'Clean up the closed-caption snippet by normalizing punctuation, casing, and line breaks while preserving the original meaning and original language.',
-      'Do not translate or add commentary. Do not repeat prior context.',
-      'Respond strictly as a JSON object with a single key: {"cleaned": "..."}.',
+      'Clean punctuation, casing, and spacing of the closed-caption snippet in its original language.',
+      'Reply ONLY with the cleaned caption text (no translation, no JSON, no quotes, no commentary).',
     ]
       .filter(Boolean)
       .join(' ');
@@ -63,23 +119,20 @@ export function buildDeepSeekSystemPrompt(
 
   if (mode === 'translated_only') {
     return [
-      'You are a real-time video subtitle translator.',
+      'Real-time video subtitle translator.',
       sourceHint,
       `Translate the closed-caption snippet${sourceName ? ` from ${sourceName}` : ''} naturally and concisely into ${targetName} (${targetLanguage}).`,
-      'Do not include explanations or repeat prior context.',
-      'Respond strictly as a JSON object with a single key: {"translated": "..."}.',
+      'Reply ONLY with the translation (no original text, no JSON, no quotes, no commentary).',
     ]
       .filter(Boolean)
       .join(' ');
   }
 
   return [
-    'You are a real-time bilingual closed-caption editor and translator.',
+    'Real-time bilingual closed-caption editor and translator.',
     sourceHint,
-    '1) Clean up the closed-caption snippet by normalizing punctuation and casing in its original language.',
-    `2) Translate the cleaned snippet${sourceName ? ` from ${sourceName}` : ''} naturally and concisely into ${targetName} (${targetLanguage}).`,
-    'Do not repeat prior context and do not add commentary.',
-    'Respond strictly as a JSON object with exactly two keys: {"cleaned": "...", "translated": "..."}.',
+    `Clean the closed-caption snippet in "cleaned" and translate it naturally${sourceName ? ` from ${sourceName}` : ''} into ${targetName} (${targetLanguage}) in "translated".`,
+    'Reply strictly as JSON: {"cleaned": "...", "translated": "..."}.',
   ]
     .filter(Boolean)
     .join(' ');
@@ -101,7 +154,7 @@ export function buildDeepSeekUserPrompt(rawText: string, recentContext?: string[
   }
 
   return [
-    'Previous captions (for continuity only — do NOT repeat them):',
+    'Previous captions (context only; do not repeat):',
     ...contextLines.map((line) => `- ${line}`),
     '',
     'Current caption:',
@@ -115,9 +168,37 @@ function stripCodeFences(content: string): string {
   return fenceMatch ? fenceMatch[1].trim() : trimmed;
 }
 
+function stripOuterQuotes(text: string): string {
+  const trimmed = text.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+      (trimmed.startsWith('“') && trimmed.endsWith('”')))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function extractTextStreamPreview(accumulated: string, mode: CaptionMode): string {
+  const trimmed = accumulated.trimStart();
+  if (!trimmed) return '';
+
+  if (trimmed.startsWith('{') || trimmed.startsWith('```')) {
+    const keys =
+      mode === 'cleanup_only'
+        ? ['cleaned', 'original', 'text']
+        : ['translated', 'translation', 'target'];
+    return extractPartialJsonStringField(trimmed, keys);
+  }
+
+  return trimmed.replace(/^["'“]+/, '').replace(/["'”]+$/, '').replace(/\s+/g, ' ').trim();
+}
+
 /**
- * Parses DeepSeek's JSON content resiliently, tolerating markdown fences,
- * alternate key names, or plain text fallback responses.
+ * Parses Chat Completions content resiliently, supporting direct plain text,
+ * strict JSON, markdown-fenced JSON, and alternate key names.
  */
 export function parseDeepSeekContent(
   content: string,
@@ -144,7 +225,6 @@ export function parseDeepSeekContent(
 
   let parsed = tryParseJson(stripped);
   if (!parsed) {
-    // Attempt extracting the first JSON object substring if wrapped in prose.
     const start = stripped.indexOf('{');
     const end = stripped.lastIndexOf('}');
     if (start !== -1 && end > start) {
@@ -176,10 +256,10 @@ export function parseDeepSeekContent(
     };
   }
 
-  // Plain-text fallback when model ignores JSON formatting
+  // Direct plain-text response (primary path for translated_only and cleanup_only)
   const lines = stripped
     .split(/\r?\n/)
-    .map((l) => l.trim())
+    .map((l) => stripOuterQuotes(l))
     .filter(Boolean);
 
   if (mode === 'cleanup_only') {
@@ -204,10 +284,16 @@ function readStringField(obj: Record<string, unknown>, keys: string[]): string {
   return '';
 }
 
+function shouldRetryWithoutResponseFormat(status: number, detail: string): boolean {
+  if (status !== 400) return false;
+  const lower = detail.toLowerCase();
+  return lower.includes('response_format') || lower.includes('json_object');
+}
+
 /**
- * Calls DeepSeek Chat Completions to clean up and/or translate a native caption.
- * Always degrades gracefully to the original caption text with a subtle status note
- * when the API key is missing or when any network/API error occurs.
+ * Calls the configured OpenAI-compatible Chat Completions API (with SSE streaming for
+ * lowest time-to-first-token) to clean up and/or translate a native caption.
+ * Always degrades gracefully to the original caption text on missing key or errors.
  */
 export async function processCaptionWithDeepSeek(
   input: DeepSeekProcessInput,
@@ -217,77 +303,158 @@ export async function processCaptionWithDeepSeek(
     return { cleanedOriginal: '', translated: '', isFallback: false };
   }
 
+  const providerLabel = input.providerLabel ?? 'DeepSeek';
   const apiKey = input.apiKey.trim();
-  if (!apiKey) {
+  if (!apiKey && !input.allowEmptyKey) {
     return {
       cleanedOriginal: raw,
       translated: '',
       isFallback: true,
-      note: 'Native CC (no DeepSeek API key)',
+      note: `Native CC (no ${providerLabel} API key)`,
     };
   }
 
   const fetchFn = input.fetchImpl ?? fetch;
-  const timeoutMs = input.timeoutMs ?? 12_000;
+  const timeoutMs = input.timeoutMs ?? 10_000;
   const endpoint = input.endpoint ?? DEEPSEEK_API_URL;
+  const model = input.model ?? DEEPSEEK_MODEL;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-  try {
-    const response = await fetchFn(endpoint, {
+  const onExternalAbort = (): void => {
+    controller.abort();
+  };
+  if (input.signal) {
+    if (input.signal.aborted) {
+      clearTimeout(timer);
+      return { cleanedOriginal: raw, translated: '', isFallback: false };
+    }
+    input.signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+
+  const messages = [
+    {
+      role: 'system',
+      content: buildDeepSeekSystemPrompt(
+        input.mode,
+        input.targetLanguage,
+        input.sourceLanguage,
+      ),
+    },
+    {
+      role: 'user',
+      content: buildDeepSeekUserPrompt(raw, input.recentContext),
+    },
+  ];
+
+  const wantsJsonFormat = input.mode === 'bilingual';
+  const wantsStream = input.stream !== false;
+  const maxTokens = input.mode === 'bilingual' ? 200 : 140;
+
+  const sendRequest = (opts: { includeResponseFormat: boolean; stream: boolean }) => {
+    const body: Record<string, unknown> = {
+      model,
+      temperature: 0,
+      max_tokens: maxTokens,
+      messages,
+    };
+    if (opts.includeResponseFormat) {
+      body.response_format = { type: 'json_object' };
+    }
+    if (opts.stream) {
+      body.stream = true;
+    }
+    return fetchFn(endpoint, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: DEEPSEEK_MODEL,
-        temperature: 0.2,
-        response_format: { type: 'json_object' },
-        messages: [
-          {
-            role: 'system',
-            content: buildDeepSeekSystemPrompt(
-              input.mode,
-              input.targetLanguage,
-              input.sourceLanguage,
-            ),
-          },
-          {
-            role: 'user',
-            content: buildDeepSeekUserPrompt(raw, input.recentContext),
-          },
-        ],
-      }),
+      headers,
+      body: JSON.stringify(body),
       signal: controller.signal,
     });
+  };
+
+  try {
+    let includeResponseFormat = wantsJsonFormat;
+    let useStream = wantsStream;
+    let response = await sendRequest({ includeResponseFormat, stream: useStream });
 
     if (!response.ok) {
       let detail = `HTTP ${response.status}`;
+      let rawErrText = '';
       try {
-        const errBody = (await response.json()) as DeepSeekChatCompletionResponse;
+        rawErrText = await response.text();
+        const errBody = JSON.parse(rawErrText) as DeepSeekChatCompletionResponse;
         if (errBody?.error?.message) {
           detail = `${response.status}: ${errBody.error.message}`;
         }
       } catch {
         // Ignore non-JSON error body
       }
-      return {
-        cleanedOriginal: raw,
-        translated: '',
-        isFallback: true,
-        note: `Native CC (DeepSeek ${detail})`,
-      };
+
+      const combinedErr = `${detail} ${rawErrText}`;
+      const retryNoFormat =
+        includeResponseFormat && shouldRetryWithoutResponseFormat(response.status, combinedErr);
+      const retryNoStream = useStream && shouldRetryWithoutStream(response.status, combinedErr);
+
+      if (retryNoFormat || retryNoStream) {
+        if (retryNoFormat) includeResponseFormat = false;
+        if (retryNoStream) useStream = false;
+        response = await sendRequest({ includeResponseFormat, stream: useStream });
+        if (!response.ok) {
+          let retryDetail = `HTTP ${response.status}`;
+          try {
+            const retryErr = (await response.json()) as DeepSeekChatCompletionResponse;
+            if (retryErr?.error?.message) {
+              retryDetail = `${response.status}: ${retryErr.error.message}`;
+            }
+          } catch {
+            // Ignore
+          }
+          return {
+            cleanedOriginal: raw,
+            translated: '',
+            isFallback: true,
+            note: `Native CC (${providerLabel} ${retryDetail})`,
+          };
+        }
+      } else {
+        return {
+          cleanedOriginal: raw,
+          translated: '',
+          isFallback: true,
+          note: `Native CC (${providerLabel} ${detail})`,
+        };
+      }
     }
 
-    const data = (await response.json()) as DeepSeekChatCompletionResponse;
-    const content = data?.choices?.[0]?.message?.content;
+    let content = '';
+    if (isEventStreamResponse(response)) {
+      let lastPreview = '';
+      content = await readOpenAiChatStream(response, (accumulated) => {
+        if (!input.onPartial) return;
+        const preview = extractTextStreamPreview(accumulated, input.mode);
+        if (preview && preview !== lastPreview) {
+          lastPreview = preview;
+          input.onPartial(preview);
+        }
+      });
+    } else {
+      const data = (await response.json()) as DeepSeekChatCompletionResponse;
+      content = data?.choices?.[0]?.message?.content ?? '';
+    }
+
     if (typeof content !== 'string' || !content.trim()) {
       return {
         cleanedOriginal: raw,
         translated: '',
         isFallback: true,
-        note: 'Native CC (empty DeepSeek response)',
+        note: `Native CC (empty ${providerLabel} response)`,
       };
     }
 
@@ -298,6 +465,9 @@ export async function processCaptionWithDeepSeek(
       isFallback: false,
     };
   } catch (err) {
+    if (input.signal?.aborted) {
+      return { cleanedOriginal: raw, translated: '', isFallback: false };
+    }
     const isAbort = err instanceof Error && err.name === 'AbortError';
     const reason = isAbort
       ? 'timeout'
@@ -308,9 +478,12 @@ export async function processCaptionWithDeepSeek(
       cleanedOriginal: raw,
       translated: '',
       isFallback: true,
-      note: `Native CC (DeepSeek ${reason})`,
+      note: `Native CC (${providerLabel} ${reason})`,
     };
   } finally {
     clearTimeout(timer);
+    if (input.signal) {
+      input.signal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }

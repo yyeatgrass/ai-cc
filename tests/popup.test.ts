@@ -1,7 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { SOURCE_LANGUAGES, TARGET_LANGUAGES } from '../src/lib/constants';
+import {
+  CAPTION_SOURCES,
+  SOURCE_LANGUAGES,
+  TARGET_LANGUAGES,
+  VISION_PROVIDERS,
+} from '../src/lib/constants';
 import { initPopup } from '../src/popup/index';
 import type { RuntimeMessage } from '../src/types/protocol';
 
@@ -71,14 +76,20 @@ function createMockPopupDocument() {
   const elements = new Map<string, MockElement>([
     ['stateBadge', new MockElement('span', 'stateBadge')],
     ['toggleBtn', new MockElement('button', 'toggleBtn')],
+    ['adjustRegionBtn', new MockElement('button', 'adjustRegionBtn')],
+    ['resetRegionBtn', new MockElement('button', 'resetRegionBtn')],
     ['statusDot', new MockElement('span', 'statusDot')],
     ['statusMessage', new MockElement('span', 'statusMessage')],
     ['statusDetail', new MockElement('p', 'statusDetail')],
     ['settingsForm', new MockElement('form', 'settingsForm')],
-    ['apiKeyInput', new MockElement('input', 'apiKeyInput')],
-    ['apiKeySaved', new MockElement('span', 'apiKeySaved')],
-    ['toggleKeyVisibility', new MockElement('button', 'toggleKeyVisibility')],
-    ['saveKeyBtn', new MockElement('button', 'saveKeyBtn')],
+    ['captionSourceSelect', new MockElement('select', 'captionSourceSelect')],
+    ['visionProviderSelect', new MockElement('select', 'visionProviderSelect')],
+    ['visionApiKeyInput', new MockElement('input', 'visionApiKeyInput')],
+    ['visionApiKeySaved', new MockElement('span', 'visionApiKeySaved')],
+    ['toggleVisionKeyVisibility', new MockElement('button', 'toggleVisionKeyVisibility')],
+    ['saveVisionKeyBtn', new MockElement('button', 'saveVisionKeyBtn')],
+    ['visionModelInput', new MockElement('input', 'visionModelInput')],
+    ['visionEndpointInput', new MockElement('input', 'visionEndpointInput')],
     ['modeSelect', new MockElement('select', 'modeSelect')],
     ['sourceLanguageSelect', new MockElement('select', 'sourceLanguageSelect')],
     ['languageSelect', new MockElement('select', 'languageSelect')],
@@ -163,50 +174,80 @@ function createMockChrome(options?: {
   return { chromeMock, store, local, sentMessages };
 }
 
-describe('popup source language selection & initialization resilience', () => {
+describe('popup unified API settings, language selection & initialization resilience', () => {
   const originalChrome = (globalThis as { chrome?: unknown }).chrome;
 
   afterEach(() => {
     (globalThis as { chrome?: unknown }).chrome = originalChrome;
   });
 
-  it('renders full-width language fields in popup.html without 2-column grid crowding', () => {
+  it('renders unified API section without redundant DeepSeek API Key field or 2-column grid crowding', () => {
     const html = readFileSync(resolve(process.cwd(), 'popup.html'), 'utf8');
+    expect(html).toContain('id="captionSourceSelect"');
+    expect(html).toContain('id="visionProviderSelect"');
+    expect(html).toContain('id="visionApiKeyInput"');
+    expect(html).toContain('id="visionModelInput"');
+    expect(html).toContain('id="visionEndpointInput"');
+    expect(html).toContain('id="adjustRegionBtn"');
     expect(html).toContain('id="sourceLanguageSelect"');
     expect(html).toContain('id="languageSelect"');
+    expect(html).not.toContain('id="apiKeyInput"');
     expect(html).not.toContain('field-grid');
   });
 
-  it('populates all source & target languages, persists sourceLanguage selection, and reloads it', async () => {
+  it('defaults to DeepSeek (deepseek-flash), auto-fills model & endpoint on preset switch, and persists across reload', async () => {
     const { chromeMock, sentMessages } = createMockChrome();
     (globalThis as { chrome?: unknown }).chrome = chromeMock;
 
     const first = createMockPopupDocument();
     await initPopup(first.doc);
 
-    const srcSelect = first.elements.get('sourceLanguageSelect')!;
-    const tgtSelect = first.elements.get('languageSelect')!;
+    const providerSelect = first.elements.get('visionProviderSelect')!;
+    const visionKeyInput = first.elements.get('visionApiKeyInput')!;
+    const visionModelInput = first.elements.get('visionModelInput')!;
+    const visionEndpointInput = first.elements.get('visionEndpointInput')!;
+    const sourceSelect = first.elements.get('captionSourceSelect')!;
+    const srcLangSelect = first.elements.get('sourceLanguageSelect')!;
+    const tgtLangSelect = first.elements.get('languageSelect')!;
 
-    expect(srcSelect.options).toHaveLength(SOURCE_LANGUAGES.length);
-    expect(tgtSelect.options).toHaveLength(TARGET_LANGUAGES.length);
-    expect(srcSelect.disabled).toBe(false);
-    expect(srcSelect.value).toBe('auto');
+    expect(providerSelect.options).toHaveLength(VISION_PROVIDERS.length);
+    expect(providerSelect.value).toBe('deepseek');
+    expect(visionModelInput.value).toBe('deepseek-flash');
+    expect(visionEndpointInput.value).toBe('https://api.deepseek.com/chat/completions');
+    expect(sourceSelect.options).toHaveLength(CAPTION_SOURCES.length);
+    expect(srcLangSelect.options).toHaveLength(SOURCE_LANGUAGES.length);
+    expect(tgtLangSelect.options).toHaveLength(TARGET_LANGUAGES.length);
 
-    srcSelect.value = 'ja';
-    srcSelect.dispatchEvent('change');
-    await new Promise((r) => setTimeout(r, 20));
+    providerSelect.value = 'gemini';
+    providerSelect.dispatchEvent('change');
+    expect(visionModelInput.value).toBe('gemini-2.5-flash');
+    expect(visionEndpointInput.value).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+    );
+
+    visionKeyInput.value = 'AIza-test-vision-key';
+    visionKeyInput.dispatchEvent('input');
+
+    srcLangSelect.value = 'ja';
+    srcLangSelect.dispatchEvent('change');
+    await new Promise((r) => setTimeout(r, 30));
 
     expect(
       sentMessages.some(
-        (m) => m.type === 'SETTINGS_UPDATED' && m.settings.sourceLanguage === 'ja',
+        (m) =>
+          m.type === 'SETTINGS_UPDATED' &&
+          m.settings.visionProvider === 'gemini' &&
+          m.settings.visionApiKey === 'AIza-test-vision-key',
       ),
     ).toBe(true);
 
-    // Reopen popup against the same storage and verify selection persisted
+    // Reopen popup against same storage and confirm persistence
     const reopened = createMockPopupDocument();
     await initPopup(reopened.doc);
+    expect(reopened.elements.get('visionProviderSelect')!.value).toBe('gemini');
+    expect(reopened.elements.get('visionApiKeyInput')!.value).toBe('AIza-test-vision-key');
+    expect(reopened.elements.get('visionModelInput')!.value).toBe('gemini-2.5-flash');
     expect(reopened.elements.get('sourceLanguageSelect')!.value).toBe('ja');
-    expect(reopened.elements.get('sourceLanguageSelect')!.disabled).toBe(false);
   });
 
   it('allows choosing sourceLanguage even if chrome.tabs.query throws or GET_STATUS hangs', async () => {
@@ -231,7 +272,6 @@ describe('popup source language selection & initialization resilience', () => {
     const { doc, elements } = createMockPopupDocument();
     const initPromise = initPopup(doc);
 
-    // Before GET_STATUS resolves, user picks Source Language
     const srcSelect = elements.get('sourceLanguageSelect')!;
     expect(srcSelect.options).toHaveLength(SOURCE_LANGUAGES.length);
     srcSelect.value = 'es';
@@ -265,44 +305,56 @@ describe('popup source language selection & initialization resilience', () => {
     expect((store.get('aiCcSettings') as { sourceLanguage?: string })?.sourceLanguage).toBe('ko');
   });
 
-  it('keeps sourceLanguageSelect enabled when switching to cleanup_only mode', async () => {
-    const { chromeMock } = createMockChrome();
+  it('enables Adjust Capture Region only while active on current tab and not native_cc only', async () => {
+    const { chromeMock, sentMessages } = createMockChrome({
+      sendMessage: async (msg) => {
+        if (msg.type === 'GET_STATUS') {
+          return {
+            ok: true,
+            status: {
+              active: true,
+              tabId: 101,
+              phase: 'vision_active',
+              activeSource: 'video_vision',
+              message: 'Reading Video Text (Vision API)',
+            },
+          };
+        }
+        return { ok: true };
+      },
+    });
     (globalThis as { chrome?: unknown }).chrome = chromeMock;
 
     const { doc, elements } = createMockPopupDocument();
     await initPopup(doc);
 
-    const modeSelect = elements.get('modeSelect')!;
-    const srcSelect = elements.get('sourceLanguageSelect')!;
-    const tgtSelect = elements.get('languageSelect')!;
+    const adjustBtn = elements.get('adjustRegionBtn')!;
+    const sourceSelect = elements.get('captionSourceSelect')!;
 
-    modeSelect.value = 'cleanup_only';
-    modeSelect.dispatchEvent('change');
-    await new Promise((r) => setTimeout(r, 20));
+    expect(adjustBtn.disabled).toBe(false);
 
-    expect(tgtSelect.disabled).toBe(true);
-    expect(srcSelect.disabled).toBe(false);
+    adjustBtn.dispatchEvent('click');
+    await new Promise((r) => setTimeout(r, 15));
+    expect(sentMessages.some((m) => m.type === 'OPEN_CAPTURE_REGION_EDITOR')).toBe(true);
 
-    srcSelect.value = 'de';
-    srcSelect.dispatchEvent('change');
-    await new Promise((r) => setTimeout(r, 20));
-
-    expect(srcSelect.value).toBe('de');
-    expect(srcSelect.disabled).toBe(false);
+    sourceSelect.value = 'native_cc';
+    sourceSelect.dispatchEvent('change');
+    expect(adjustBtn.disabled).toBe(true);
   });
 
-  it('flushes pending sourceLanguage save before sending START_CAPTURE on immediate toggle click', async () => {
+  it('flushes pending saves before sending START_CAPTURE on immediate toggle click', async () => {
     const events: string[] = [];
     const { chromeMock, store } = createMockChrome({
       delaySetMs: 30,
       sendMessage: async (msg) => {
         if (msg.type === 'START_CAPTURE') {
-          const savedLang = (store.get('aiCcSettings') as { sourceLanguage?: string } | undefined)
-            ?.sourceLanguage;
-          events.push(`START_CAPTURE:${savedLang}`);
+          const saved = store.get('aiCcSettings') as
+            | { sourceLanguage?: string; visionApiKey?: string }
+            | undefined;
+          events.push(`START_CAPTURE:${saved?.sourceLanguage}:${saved?.visionApiKey}`);
           return {
             ok: true,
-            status: { active: true, tabId: 101, phase: 'listening', message: 'Listening (Native CC)' },
+            status: { active: true, tabId: 101, phase: 'vision_active', message: 'Reading Video Text (Vision API)' },
           };
         }
         return { ok: true };
@@ -314,13 +366,16 @@ describe('popup source language selection & initialization resilience', () => {
     await initPopup(doc);
 
     const srcSelect = elements.get('sourceLanguageSelect')!;
+    const visionKeyInput = elements.get('visionApiKeyInput')!;
     const toggleBtn = elements.get('toggleBtn')!;
 
-    srcSelect.value = 'fr';
+    srcSelect.value = 'ja';
     srcSelect.dispatchEvent('change');
+    visionKeyInput.value = 'sk-flush-vision';
+    visionKeyInput.dispatchEvent('input');
     toggleBtn.dispatchEvent('click');
 
-    await new Promise((r) => setTimeout(r, 80));
-    expect(events).toEqual(['START_CAPTURE:fr']);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(events).toEqual(['START_CAPTURE:ja:sk-flush-vision']);
   });
 });
