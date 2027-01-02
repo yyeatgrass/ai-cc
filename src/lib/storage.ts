@@ -1,13 +1,23 @@
-import type { CaptionMode, ExtensionSettings } from '../types/protocol';
+import type {
+  CaptionMode,
+  CaptionSource,
+  ExtensionSettings,
+  OcrRegion,
+} from '../types/protocol';
 import {
   API_KEY_STORAGE_KEY,
   CAPTION_MODES,
+  CAPTION_SOURCES,
+  DEFAULT_OCR_REGION,
   DEFAULT_SETTINGS,
+  OCR_REGION_STORAGE_KEY,
   SOURCE_LANGUAGES,
   STORAGE_KEY,
 } from './constants';
+import { clampOcrRegion } from './video-ocr';
 
 const VALID_MODES = new Set<CaptionMode>(CAPTION_MODES.map((m) => m.value));
+const VALID_SOURCES = new Set<CaptionSource>(CAPTION_SOURCES.map((s) => s.value));
 const SOURCE_LANGUAGE_BY_LOWER = new Map<string, string>(
   SOURCE_LANGUAGES.map((l) => [l.code.toLowerCase(), l.code]),
 );
@@ -47,6 +57,11 @@ export function sanitizeSettings(
       ? raw.captionMode
       : DEFAULT_SETTINGS.captionMode;
 
+  const captionSource =
+    raw?.captionSource && VALID_SOURCES.has(raw.captionSource)
+      ? raw.captionSource
+      : DEFAULT_SETTINGS.captionSource;
+
   const rawSourceLang =
     typeof raw?.sourceLanguage === 'string' ? raw.sourceLanguage.trim() : '';
   const canonicalSourceLang = rawSourceLang
@@ -71,6 +86,7 @@ export function sanitizeSettings(
     sourceLanguage,
     targetLanguage,
     captionMode,
+    captionSource,
     fontSize,
   };
 }
@@ -172,4 +188,20 @@ export function saveSettings(
 
 export function saveApiKey(apiKey: string): Promise<ExtensionSettings> {
   return saveSettings({ deepseekApiKey: apiKey });
+}
+
+export async function loadOcrRegion(): Promise<OcrRegion> {
+  const result = await chrome.storage.local.get([OCR_REGION_STORAGE_KEY]);
+  const raw = result[OCR_REGION_STORAGE_KEY] as Partial<OcrRegion> | undefined;
+  return clampOcrRegion(raw);
+}
+
+export async function saveOcrRegion(region: Partial<OcrRegion>): Promise<OcrRegion> {
+  const clean = clampOcrRegion(region);
+  await chrome.storage.local.set({ [OCR_REGION_STORAGE_KEY]: clean });
+  return clean;
+}
+
+export async function resetOcrRegion(): Promise<OcrRegion> {
+  return saveOcrRegion(DEFAULT_OCR_REGION);
 }

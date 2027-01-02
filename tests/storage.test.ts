@@ -1,12 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   API_KEY_STORAGE_KEY,
+  DEFAULT_OCR_REGION,
   DEFAULT_SETTINGS,
   STORAGE_KEY,
   getSourceLanguagePromptName,
   matchesLanguageTag,
 } from '../src/lib/constants';
-import { loadSettings, sanitizeSettings, saveApiKey, saveSettings } from '../src/lib/storage';
+import {
+  loadOcrRegion,
+  loadSettings,
+  resetOcrRegion,
+  sanitizeSettings,
+  saveApiKey,
+  saveOcrRegion,
+  saveSettings,
+} from '../src/lib/storage';
 
 function createMockLocalStorage(initial: Record<string, unknown> = {}) {
   const store = new Map<string, unknown>(Object.entries(initial));
@@ -42,7 +51,7 @@ function createMockLocalStorage(initial: Record<string, unknown> = {}) {
   return { store, local };
 }
 
-describe('settings & DeepSeek API key persistence (chrome.storage.local)', () => {
+describe('settings, OCR region & DeepSeek API key persistence (chrome.storage.local)', () => {
   const originalChrome = (globalThis as { chrome?: unknown }).chrome;
 
   beforeEach(() => {
@@ -56,17 +65,23 @@ describe('settings & DeepSeek API key persistence (chrome.storage.local)', () =>
     (globalThis as { chrome?: unknown }).chrome = originalChrome;
   });
 
-  it('persists deepseekApiKey and sourceLanguage across repeated loadSettings calls', async () => {
+  it('persists deepseekApiKey, sourceLanguage, and captionSource across repeated loadSettings calls', async () => {
     expect(await loadSettings()).toEqual(DEFAULT_SETTINGS);
 
     await saveApiKey('  sk-live-secret-12345  ');
-    await saveSettings({ sourceLanguage: 'ja', targetLanguage: 'en', fontSize: 24 });
+    await saveSettings({
+      sourceLanguage: 'ja',
+      targetLanguage: 'en',
+      captionSource: 'video_ocr',
+      fontSize: 24,
+    });
 
     // Simulate closing and reopening the popup / browser restart by reading fresh from chrome.storage.local
     const reloaded = await loadSettings();
     expect(reloaded.deepseekApiKey).toBe('sk-live-secret-12345');
     expect(reloaded.sourceLanguage).toBe('ja');
     expect(reloaded.targetLanguage).toBe('en');
+    expect(reloaded.captionSource).toBe('video_ocr');
     expect(reloaded.fontSize).toBe(24);
   });
 
@@ -76,6 +91,7 @@ describe('settings & DeepSeek API key persistence (chrome.storage.local)', () =>
       saveSettings({ sourceLanguage: 'en' }),
       saveSettings({ targetLanguage: 'zh-TW' }),
       saveSettings({ captionMode: 'translated_only' }),
+      saveSettings({ captionSource: 'native_cc' }),
     ]);
 
     const reloaded = await loadSettings();
@@ -83,6 +99,7 @@ describe('settings & DeepSeek API key persistence (chrome.storage.local)', () =>
     expect(reloaded.sourceLanguage).toBe('en');
     expect(reloaded.targetLanguage).toBe('zh-TW');
     expect(reloaded.captionMode).toBe('translated_only');
+    expect(reloaded.captionSource).toBe('native_cc');
   });
 
   it('recovers API key written directly to API_KEY_STORAGE_KEY even if settings blob was not written yet', async () => {
@@ -109,6 +126,7 @@ describe('settings & DeepSeek API key persistence (chrome.storage.local)', () =>
     expect(loaded.deepseekApiKey).toBe('sk-legacy-key');
     expect(loaded.sourceLanguage).toBe('auto');
     expect(loaded.targetLanguage).toBe('ko');
+    expect(loaded.captionSource).toBe('auto');
     expect('whisperModel' in loaded).toBe(false);
 
     // Explicitly clearing the key persists empty string
@@ -117,17 +135,19 @@ describe('settings & DeepSeek API key persistence (chrome.storage.local)', () =>
     expect(cleared.deepseekApiKey).toBe('');
   });
 
-  it('sanitizes invalid sourceLanguage, mode, and fontSize values safely and normalizes sourceLanguage casing', () => {
+  it('sanitizes invalid sourceLanguage, captionSource, mode, and fontSize values safely', () => {
     const sanitized = sanitizeSettings({
       deepseekApiKey: '  sk-clean  ',
       sourceLanguage: 'invalid-lang',
       captionMode: 'bogus' as never,
+      captionSource: 'unknown_source' as never,
       fontSize: 999,
     });
 
     expect(sanitized.deepseekApiKey).toBe('sk-clean');
     expect(sanitized.sourceLanguage).toBe('auto');
     expect(sanitized.captionMode).toBe(DEFAULT_SETTINGS.captionMode);
+    expect(sanitized.captionSource).toBe(DEFAULT_SETTINGS.captionSource);
     expect(sanitized.fontSize).toBe(36);
 
     expect(sanitizeSettings({ sourceLanguage: 'JA' }).sourceLanguage).toBe('ja');
@@ -162,6 +182,7 @@ describe('settings & DeepSeek API key persistence (chrome.storage.local)', () =>
       saveSettings({ sourceLanguage: 'fr' }),
       saveSettings({ targetLanguage: 'en' }),
       saveSettings({ captionMode: 'cleanup_only' }),
+      saveSettings({ captionSource: 'video_ocr' }),
       saveApiKey('sk-after-load'),
     ]);
 
@@ -171,8 +192,21 @@ describe('settings & DeepSeek API key persistence (chrome.storage.local)', () =>
       sourceLanguage: 'fr',
       targetLanguage: 'en',
       captionMode: 'cleanup_only',
+      captionSource: 'video_ocr',
       fontSize: DEFAULT_SETTINGS.fontSize,
     });
+  });
+
+  it('persists, clamps, and resets normalized OCR capture regions', async () => {
+    expect(await loadOcrRegion()).toEqual(DEFAULT_OCR_REGION);
+
+    const saved = await saveOcrRegion({ x: 0.1, y: 0.34, width: 0.8, height: 0.18 });
+    expect(saved).toEqual({ x: 0.1, y: 0.34, width: 0.8, height: 0.18 });
+    expect(await loadOcrRegion()).toEqual(saved);
+
+    const reset = await resetOcrRegion();
+    expect(reset).toEqual(DEFAULT_OCR_REGION);
+    expect(await loadOcrRegion()).toEqual(DEFAULT_OCR_REGION);
   });
 });
 

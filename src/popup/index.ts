@@ -1,5 +1,6 @@
 import {
   CAPTION_MODES,
+  CAPTION_SOURCES,
   DEFAULT_SETTINGS,
   SOURCE_LANGUAGES,
   TARGET_LANGUAGES,
@@ -7,6 +8,7 @@ import {
 import { loadSettings, saveApiKey, saveSettings } from '../lib/storage';
 import type {
   CaptionMode,
+  CaptionSource,
   ExtensionSettings,
   RuntimeMessage,
   SessionStatus,
@@ -23,8 +25,12 @@ function getElement<T extends HTMLElement>(doc: Document, id: string): T {
 export async function initPopup(doc: Document = document): Promise<void> {
   const stateBadge = getElement<HTMLSpanElement>(doc, 'stateBadge');
   const toggleBtn = getElement<HTMLButtonElement>(doc, 'toggleBtn');
+  const adjustRegionBtn = getElement<HTMLButtonElement>(doc, 'adjustRegionBtn');
+  const resetRegionBtn = getElement<HTMLButtonElement>(doc, 'resetRegionBtn');
   const statusDot = getElement<HTMLSpanElement>(doc, 'statusDot');
   const statusMessage = getElement<HTMLSpanElement>(doc, 'statusMessage');
+  const ocrProgressWrap = getElement<HTMLDivElement>(doc, 'ocrProgressWrap');
+  const ocrProgressBar = getElement<HTMLDivElement>(doc, 'ocrProgressBar');
   const statusDetail = getElement<HTMLParagraphElement>(doc, 'statusDetail');
 
   const settingsForm = getElement<HTMLFormElement>(doc, 'settingsForm');
@@ -32,8 +38,10 @@ export async function initPopup(doc: Document = document): Promise<void> {
   const apiKeySaved = getElement<HTMLSpanElement>(doc, 'apiKeySaved');
   const toggleKeyVisibility = getElement<HTMLButtonElement>(doc, 'toggleKeyVisibility');
   const saveKeyBtn = getElement<HTMLButtonElement>(doc, 'saveKeyBtn');
+  const captionSourceSelect = getElement<HTMLSelectElement>(doc, 'captionSourceSelect');
   const modeSelect = getElement<HTMLSelectElement>(doc, 'modeSelect');
   const sourceLanguageSelect = getElement<HTMLSelectElement>(doc, 'sourceLanguageSelect');
+  const sourceLanguageHint = getElement<HTMLParagraphElement>(doc, 'sourceLanguageHint');
   const languageSelect = getElement<HTMLSelectElement>(doc, 'languageSelect');
   const fontSizeInput = getElement<HTMLInputElement>(doc, 'fontSizeInput');
   const fontSizeValue = getElement<HTMLSpanElement>(doc, 'fontSizeValue');
@@ -44,13 +52,41 @@ export async function initPopup(doc: Document = document): Promise<void> {
     active: false,
     tabId: null,
     phase: 'idle',
-    message: 'Ready — Translates native video captions',
+    message: 'Ready — Native CC or Local Video OCR',
   };
   let savedBadgeTimer: ReturnType<typeof setTimeout> | null = null;
+  let resetBtnTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingSave: Promise<unknown> = Promise.resolve();
   const dirtyFields = new Set<keyof ExtensionSettings>();
 
+  function updateOcrHintsAndControls(): void {
+    const activeOnThisTab = currentStatus.active && currentStatus.tabId === currentTabId;
+    const isNativeOnly = captionSourceSelect.value === 'native_cc';
+
+    adjustRegionBtn.disabled = !activeOnThisTab || isNativeOnly;
+
+    const showAutoLangHint =
+      sourceLanguageSelect.value === 'auto' &&
+      (captionSourceSelect.value === 'video_ocr' ||
+        currentStatus.phase === 'ocr_active' ||
+        currentStatus.phase === 'loading_ocr');
+
+    if (showAutoLangHint) {
+      sourceLanguageHint.classList.remove('hidden');
+    } else {
+      sourceLanguageHint.classList.add('hidden');
+    }
+  }
+
   function populateSelectOptions(): void {
+    captionSourceSelect.replaceChildren();
+    for (const source of CAPTION_SOURCES) {
+      const opt = doc.createElement('option');
+      opt.value = source.value;
+      opt.textContent = source.label;
+      captionSourceSelect.appendChild(opt);
+    }
+
     modeSelect.replaceChildren();
     for (const mode of CAPTION_MODES) {
       const opt = doc.createElement('option');
@@ -75,6 +111,7 @@ export async function initPopup(doc: Document = document): Promise<void> {
       languageSelect.appendChild(opt);
     }
 
+    captionSourceSelect.value = DEFAULT_SETTINGS.captionSource;
     modeSelect.value = DEFAULT_SETTINGS.captionMode;
     sourceLanguageSelect.value = DEFAULT_SETTINGS.sourceLanguage;
     sourceLanguageSelect.disabled = false;
@@ -82,6 +119,7 @@ export async function initPopup(doc: Document = document): Promise<void> {
     languageSelect.disabled = DEFAULT_SETTINGS.captionMode === 'cleanup_only';
     fontSizeInput.value = String(DEFAULT_SETTINGS.fontSize);
     fontSizeValue.textContent = `${DEFAULT_SETTINGS.fontSize}px`;
+    updateOcrHintsAndControls();
   }
 
   function showApiKeyIndicator(text: string, transient = false): void {
@@ -119,6 +157,10 @@ export async function initPopup(doc: Document = document): Promise<void> {
       showApiKeyIndicator(settings.deepseekApiKey ? 'Saved locally' : '');
     }
 
+    if (!dirtyFields.has('captionSource')) {
+      captionSourceSelect.value = settings.captionSource;
+    }
+
     if (!dirtyFields.has('captionMode')) {
       modeSelect.value = settings.captionMode;
       languageSelect.disabled = settings.captionMode === 'cleanup_only';
@@ -137,6 +179,8 @@ export async function initPopup(doc: Document = document): Promise<void> {
       fontSizeInput.value = String(settings.fontSize);
       fontSizeValue.textContent = `${settings.fontSize}px`;
     }
+
+    updateOcrHintsAndControls();
   }
 
   function renderStatus(status: SessionStatus): void {
@@ -163,6 +207,11 @@ export async function initPopup(doc: Document = document): Promise<void> {
         stateBadge.textContent = 'Starting';
         statusDot.classList.add('dot-loading');
         break;
+      case 'loading_ocr':
+        stateBadge.classList.add('badge-loading');
+        stateBadge.textContent = 'Loading OCR';
+        statusDot.classList.add('dot-loading');
+        break;
       case 'waiting':
         stateBadge.classList.add('badge-waiting');
         stateBadge.textContent = 'Waiting';
@@ -171,6 +220,11 @@ export async function initPopup(doc: Document = document): Promise<void> {
       case 'listening':
         stateBadge.classList.add('badge-live');
         stateBadge.textContent = 'Native CC';
+        statusDot.classList.add('dot-live');
+        break;
+      case 'ocr_active':
+        stateBadge.classList.add('badge-live');
+        stateBadge.textContent = 'Video OCR';
         statusDot.classList.add('dot-live');
         break;
       case 'error':
@@ -185,7 +239,17 @@ export async function initPopup(doc: Document = document): Promise<void> {
         break;
     }
 
-    statusMessage.textContent = status.message || 'Ready — Translates native video captions';
+    statusMessage.textContent = status.message || 'Ready — Native CC or Local Video OCR';
+
+    if (status.phase === 'loading_ocr') {
+      const pct = Math.max(5, Math.min(100, Math.round(status.ocrProgress ?? 10)));
+      ocrProgressWrap.classList.remove('hidden');
+      if (ocrProgressBar.style) {
+        ocrProgressBar.style.width = `${pct}%`;
+      }
+    } else {
+      ocrProgressWrap.classList.add('hidden');
+    }
 
     if (status.error) {
       statusDetail.textContent = status.error;
@@ -200,6 +264,8 @@ export async function initPopup(doc: Document = document): Promise<void> {
       statusDetail.textContent = '';
       statusDetail.className = 'status-detail hidden';
     }
+
+    updateOcrHintsAndControls();
   }
 
   async function broadcastSettings(settings: ExtensionSettings): Promise<void> {
@@ -214,12 +280,14 @@ export async function initPopup(doc: Document = document): Promise<void> {
   }
 
   function trackSave<T>(promise: Promise<T>): Promise<T> {
-    pendingSave = pendingSave.then(
-      () => promise,
-      () => promise,
-    ).catch(() => {
-      // Keep pendingSave chain healthy after transient storage failures
-    });
+    pendingSave = pendingSave
+      .then(
+        () => promise,
+        () => promise,
+      )
+      .catch(() => {
+        // Keep pendingSave chain healthy after transient storage failures
+      });
     return promise;
   }
 
@@ -227,6 +295,7 @@ export async function initPopup(doc: Document = document): Promise<void> {
     const updated = await trackSave(saveSettings(partial));
     languageSelect.disabled = updated.captionMode === 'cleanup_only';
     sourceLanguageSelect.disabled = false;
+    updateOcrHintsAndControls();
     await broadcastSettings(updated);
   }
 
@@ -248,7 +317,7 @@ export async function initPopup(doc: Document = document): Promise<void> {
   }
 
   // 1. Populate controls and attach all listeners synchronously before any async Chrome API calls,
-  //    so user interactions (such as choosing Source Language) work immediately and never drop
+  //    so user interactions (such as choosing Source Language or Caption Source) work immediately
   //    even if the MV3 service worker is waking up or chrome.tabs.query fails.
   populateSelectOptions();
 
@@ -278,6 +347,35 @@ export async function initPopup(doc: Document = document): Promise<void> {
       }
     } finally {
       toggleBtn.disabled = false;
+    }
+  });
+
+  adjustRegionBtn.addEventListener('click', async () => {
+    try {
+      await chrome.runtime.sendMessage({
+        type: 'OPEN_OCR_REGION_EDITOR',
+      } satisfies RuntimeMessage);
+      if (typeof window !== 'undefined' && typeof window.close === 'function') {
+        window.close();
+      }
+    } catch {
+      // Ignore if tab cannot be reached
+    }
+  });
+
+  resetRegionBtn.addEventListener('click', async () => {
+    try {
+      await chrome.runtime.sendMessage({
+        type: 'RESET_OCR_REGION',
+      } satisfies RuntimeMessage);
+      resetRegionBtn.textContent = 'Reset!';
+      if (resetBtnTimer !== null) clearTimeout(resetBtnTimer);
+      resetBtnTimer = setTimeout(() => {
+        resetBtnTimer = null;
+        resetRegionBtn.textContent = 'Reset';
+      }, 1200);
+    } catch {
+      // Ignore transient errors
     }
   });
 
@@ -319,6 +417,13 @@ export async function initPopup(doc: Document = document): Promise<void> {
     }
   });
 
+  captionSourceSelect.addEventListener('change', () => {
+    dirtyFields.add('captionSource');
+    const nextSource = captionSourceSelect.value as CaptionSource;
+    updateOcrHintsAndControls();
+    void persistAndBroadcast({ captionSource: nextSource });
+  });
+
   modeSelect.addEventListener('change', () => {
     dirtyFields.add('captionMode');
     const nextMode = modeSelect.value as CaptionMode;
@@ -329,6 +434,7 @@ export async function initPopup(doc: Document = document): Promise<void> {
 
   sourceLanguageSelect.addEventListener('change', () => {
     dirtyFields.add('sourceLanguage');
+    updateOcrHintsAndControls();
     void persistAndBroadcast({ sourceLanguage: sourceLanguageSelect.value });
   });
 
