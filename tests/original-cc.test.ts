@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import { STATUS_LISTENING, STATUS_WAITING } from '../src/lib/constants';
 import {
   AI_CC_HOST_ID,
   OriginalCaptionDeduplicator,
+  deriveNativeCcStatus,
   extractActiveCuesText,
   extractDomCaptionText,
   isOwnOverlayNode,
@@ -127,7 +129,7 @@ describe('isOwnOverlayNode & extractDomCaptionText', () => {
 
   it('extracts YouTube .ytp-caption-segment captions cleanly', () => {
     const seg1 = makeElement({ className: 'ytp-caption-segment', textContent: 'Welcome to the talk' });
-    const seg2 = makeElement({ className: 'ytp-caption-segment', textContent: 'about local AI.' });
+    const seg2 = makeElement({ className: 'ytp-caption-segment', textContent: 'about native captions.' });
 
     const root: DomQueryRootLike = {
       querySelectorAll: (selector) => (selector === '.ytp-caption-segment' ? [seg1, seg2] : []),
@@ -135,7 +137,7 @@ describe('isOwnOverlayNode & extractDomCaptionText', () => {
 
     const result = extractDomCaptionText(root, makeRect(0, 0, 800, 450));
     expect(result).toEqual({
-      text: 'Welcome to the talk\nabout local AI.',
+      text: 'Welcome to the talk\nabout native captions.',
       matchedSelector: '.ytp-caption-segment',
     });
   });
@@ -181,6 +183,20 @@ describe('isOwnOverlayNode & extractDomCaptionText', () => {
     expect(result?.text).toBe('Actual video subtitle line');
   });
 
+  it('does not match generic caption/subtitle classes when no videoRect is present', () => {
+    const articleSubtitle = makeElement({
+      className: 'article-subtitle',
+      textContent: 'Just a regular article subheading',
+    });
+
+    const root: DomQueryRootLike = {
+      querySelectorAll: (selector) =>
+        selector.includes('[class*="caption"]') ? [articleSubtitle] : [],
+    };
+
+    expect(extractDomCaptionText(root, null)).toBeNull();
+  });
+
   it('skips hidden DOM caption nodes', () => {
     const hiddenCue = makeElement({
       className: 'caption-window',
@@ -215,5 +231,52 @@ describe('OriginalCaptionDeduplicator', () => {
 
     dedup.reset();
     expect(dedup.accept('Third line')).toBe('Third line');
+  });
+});
+
+describe('deriveNativeCcStatus', () => {
+  it('returns active listening status when native captions or tracks are detected', () => {
+    expect(
+      deriveNativeCcStatus(42, {
+        hasTrack: false,
+        hasLoadedCues: false,
+        hasDomCaption: true,
+        initialText: 'Welcome back',
+      }),
+    ).toEqual({
+      active: true,
+      tabId: 42,
+      phase: 'listening',
+      message: STATUS_LISTENING,
+    });
+
+    expect(
+      deriveNativeCcStatus(42, {
+        hasTrack: true,
+        hasLoadedCues: false,
+        hasDomCaption: false,
+      }),
+    ).toEqual({
+      active: true,
+      tabId: 42,
+      phase: 'listening',
+      message: STATUS_LISTENING,
+    });
+  });
+
+  it('returns non-error waiting status when no native captions are visible yet', () => {
+    const status = deriveNativeCcStatus(7, {
+      hasTrack: false,
+      hasLoadedCues: false,
+      hasDomCaption: false,
+    });
+
+    expect(status).toEqual({
+      active: true,
+      tabId: 7,
+      phase: 'waiting',
+      message: STATUS_WAITING,
+    });
+    expect(status.error).toBeUndefined();
   });
 });

@@ -1,10 +1,14 @@
 import { CaptionStateManager } from '../lib/captions';
-import { API_KEY_STORAGE_KEY, STORAGE_KEY } from '../lib/constants';
-import { processTranscriptWithDeepSeek } from '../lib/deepseek';
 import {
-  CaptionSourceController,
-  formatSourceListeningMessage,
-} from '../lib/source-controller';
+  API_KEY_STORAGE_KEY,
+  STATUS_CHECKING,
+  STATUS_LISTENING,
+  STATUS_READY,
+  STATUS_WAITING,
+  STORAGE_KEY,
+} from '../lib/constants';
+import { processCaptionWithDeepSeek } from '../lib/deepseek';
+import { deriveNativeCcStatus } from '../lib/original-cc';
 import { loadSettings } from '../lib/storage';
 import type {
   ExtensionSettings,
@@ -13,25 +17,20 @@ import type {
   SessionStatus,
 } from '../types/protocol';
 
-const OFFSCREEN_DOCUMENT_PATH = 'offscreen.html';
-const TRACK_LOAD_WATCHDOG_MS = 3_500;
-
+let activeTabId: number | null = null;
 let currentStatus: SessionStatus = {
   active: false,
   tabId: null,
   phase: 'idle',
-  message: 'Ready',
+  message: STATUS_READY,
 };
 
-const sourceController = new CaptionSourceController();
-const originalCcState = new CaptionStateManager();
+const captionState = new CaptionStateManager();
 
 let cachedSettings: ExtensionSettings | null = null;
-let creatingOffscreen: Promise<void> | null = null;
-let trackWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
 let sessionToken = 0;
-let originalCcSeq = 0;
-let lastRenderedOriginalCcSeq = 0;
+let captionSeq = 0;
+let lastRenderedCaptionSeq = 0;
 
 function isRestrictedUrl(url: string | undefined): boolean {
   if (!url) return true;
@@ -45,72 +44,11 @@ function isRestrictedUrl(url: string | undefined): boolean {
   );
 }
 
-function clearTrackWatchdog(): void {
-  if (trackWatchdogTimer !== null) {
-    clearTimeout(trackWatchdogTimer);
-    trackWatchdogTimer = null;
-  }
-}
-
 async function getLatestSettings(): Promise<ExtensionSettings> {
   if (!cachedSettings) {
     cachedSettings = await loadSettings();
   }
   return cachedSettings;
-}
-
-async function hasOffscreenDocument(): Promise<boolean> {
-  const offscreenUrl = chrome.runtime.getURL(OFFSCREEN_DOCUMENT_PATH);
-  if ('getContexts' in chrome.runtime) {
-    const contexts = await chrome.runtime.getContexts({
-      contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT],
-      documentUrls: [offscreenUrl],
-    });
-    return contexts.length > 0;
-  }
-  return false;
-}
-
-async function ensureOffscreenDocument(): Promise<void> {
-  if (await hasOffscreenDocument()) {
-    return;
-  }
-
-  if (creatingOffscreen) {
-    await creatingOffscreen;
-    return;
-  }
-
-  creatingOffscreen = chrome.offscreen.createDocument({
-    url: OFFSCREEN_DOCUMENT_PATH,
-    reasons: [
-      chrome.offscreen.Reason.USER_MEDIA,
-      chrome.offscreen.Reason.AUDIO_PLAYBACK,
-    ],
-    justification:
-      'Capture active tab audio for local Whisper speech-to-text while keeping tab audio audible.',
-  });
-
-  try {
-    await creatingOffscreen;
-  } finally {
-    creatingOffscreen = null;
-  }
-}
-
-async function teardownOffscreenDocument(): Promise<void> {
-  if (await hasOffscreenDocument()) {
-    try {
-      await chrome.runtime.sendMessage({ type: 'OFFSCREEN_STOP' } satisfies RuntimeMessage);
-    } catch {
-      // Offscreen document may already be closing
-    }
-    try {
-      await chrome.offscreen.closeDocument();
-    } catch {
-      // Ignore if already closed
-    }
-  }
 }
 
 async function ensureContentScript(tabId: number): Promise<void> {
@@ -127,7 +65,10 @@ async function ensureContentScript(tabId: number): Promise<void> {
   });
 }
 
-async function sendToTab<T = unknown>(tabId: number, message: RuntimeMessage): Promise<T | undefined> {
+async function sendToTab<T = unknown>(
+  tabId: number,
+  message: RuntimeMessage,
+): Promise<T | undefined> {
   try {
     return (await chrome.tabs.sendMessage(tabId, message)) as T;
   } catch {
@@ -148,80 +89,13 @@ function broadcastStatus(status: SessionStatus): void {
     });
 }
 
-async function startSpeechFallback(tabId: number, tokenAtStart: number): Promise<void> {
-  clearTrackWatchdog();
-  const settings = await getLatestSettings();
-
-  if (
-    tokenAtStart !== sessionToken ||
-    !sourceController.isActive() ||
-    sourceController.getActiveTabId() !== tabId ||
-    sourceController.getActiveSource() !== 'speech'
-  ) {
-    return;
-  }
-
-  try {
-    const streamId = await chrome.tabCapture.getMediaStreamId({
-      targetTabId: tabId,
-    });
-
-    if (
-      tokenAtStart !== sessionToken ||
-      !sourceController.isActive() ||
-      sourceController.getActiveSource() !== 'speech'
-    ) {
-      return;
-    }
-
-    await ensureOffscreenDocument();
-
-    if (
-      tokenAtStart !== sessionToken ||
-      !sourceController.isActive() ||
-      sourceController.getActiveSource() !== 'speech'
-    ) {
-      await teardownOffscreenDocument();
-      return;
-    }
-
-    broadcastStatus({
-      active: true,
-      tabId,
-      phase: 'starting',
-      source: 'speech',
-      message: 'Starting Speech / Whisper capture…',
-    });
-
-    await chrome.runtime.sendMessage({
-      type: 'OFFSCREEN_START',
-      tabId,
-      streamId,
-      settings,
-    } satisfies RuntimeMessage);
-  } catch (err) {
-    if (tokenAtStart !== sessionToken) return;
-    const errorMessage =
-      err instanceof Error ? err.message : 'Unable to start tab audio capture.';
-    sourceController.stopSession();
-    broadcastStatus({
-      active: false,
-      tabId: null,
-      phase: 'error',
-      source: 'speech',
-      message: 'Failed to start Speech / Whisper fallback',
-      error: errorMessage,
-    });
-  }
-}
-
-async function processOriginalCcText(
+async function processNativeCaption(
   tabId: number,
   text: string,
   trackLanguage?: string,
 ): Promise<void> {
   const tokenAtStart = sessionToken;
-  const seq = ++originalCcSeq;
+  const seq = ++captionSeq;
   const settings = await getLatestSettings();
   const modeAtCall = settings.captionMode;
 
@@ -230,38 +104,26 @@ async function processOriginalCcText(
       ? settings.sourceLanguage
       : trackLanguage;
 
-  const processed = await processTranscriptWithDeepSeek({
-    rawTranscript: text,
+  const processed = await processCaptionWithDeepSeek({
+    rawText: text,
     apiKey: settings.deepseekApiKey,
     mode: modeAtCall,
     sourceLanguage: effectiveSourceLanguage,
     targetLanguage: settings.targetLanguage,
-    inputSource: 'original_cc',
-    recentContext: originalCcState.getRecentContext(),
+    recentContext: captionState.getRecentContext(),
   });
 
-  if (
-    tokenAtStart !== sessionToken ||
-    !sourceController.isActive() ||
-    sourceController.getActiveTabId() !== tabId ||
-    sourceController.getActiveSource() !== 'original_cc'
-  ) {
+  if (tokenAtStart !== sessionToken || activeTabId !== tabId) {
     return;
   }
 
   // Drop out-of-order slower responses if a newer caption already rendered
-  if (seq < lastRenderedOriginalCcSeq) {
+  if (seq < lastRenderedCaptionSeq) {
     return;
   }
-  lastRenderedOriginalCcSeq = seq;
+  lastRenderedCaptionSeq = seq;
 
-  const caption = originalCcState.commit(
-    text,
-    modeAtCall,
-    processed,
-    Date.now(),
-    'original_cc',
-  );
+  const caption = captionState.commit(text, modeAtCall, processed, Date.now());
 
   await sendToTab(tabId, {
     type: 'CONTENT_SHOW_CAPTION',
@@ -272,24 +134,9 @@ async function processOriginalCcText(
     active: true,
     tabId,
     phase: 'listening',
-    source: 'original_cc',
-    message: formatSourceListeningMessage('original_cc'),
+    message: STATUS_LISTENING,
     warning: caption.isFallback ? caption.note : undefined,
   });
-}
-
-function scheduleTrackWatchdog(tabId: number, tokenAtStart: number): void {
-  clearTrackWatchdog();
-  trackWatchdogTimer = setTimeout(() => {
-    trackWatchdogTimer = null;
-    if (tokenAtStart !== sessionToken) return;
-
-    const action = sourceController.handleWatchdogTimeout();
-    if (action.kind === 'switch_to_speech') {
-      broadcastStatus(action.status);
-      void startSpeechFallback(tabId, tokenAtStart);
-    }
-  }, TRACK_LOAD_WATCHDOG_MS);
 }
 
 async function handleStartCapture(requestedTabId?: number): Promise<SessionStatus> {
@@ -318,7 +165,7 @@ async function handleStartCapture(requestedTabId?: number): Promise<SessionStatu
       active: false,
       tabId: null,
       phase: 'error',
-      message: 'Cannot capture this page',
+      message: 'Cannot monitor this page',
       error: 'Chrome restricts extensions on internal browser and Web Store pages.',
     };
     broadcastStatus(status);
@@ -328,7 +175,7 @@ async function handleStartCapture(requestedTabId?: number): Promise<SessionStatu
   const tabId = tab.id;
 
   // Cleanly stop any prior session before starting a fresh one.
-  if (sourceController.isActive()) {
+  if (activeTabId !== null) {
     await handleStopCapture();
   }
 
@@ -336,9 +183,9 @@ async function handleStartCapture(requestedTabId?: number): Promise<SessionStatu
   cachedSettings = settings;
   sessionToken++;
   const tokenAtStart = sessionToken;
-  originalCcSeq = 0;
-  lastRenderedOriginalCcSeq = 0;
-  originalCcState.reset();
+  captionSeq = 0;
+  lastRenderedCaptionSeq = 0;
+  captionState.reset();
 
   try {
     await ensureContentScript(tabId);
@@ -347,13 +194,22 @@ async function handleStartCapture(requestedTabId?: number): Promise<SessionStatu
       fontSize: settings.fontSize,
     });
 
-    const detectingStatus = sourceController.startSession(tabId);
-    broadcastStatus(detectingStatus);
+    activeTabId = tabId;
+    broadcastStatus({
+      active: true,
+      tabId,
+      phase: 'starting',
+      message: STATUS_CHECKING,
+    });
 
     const monitorRes = await sendToTab<{ ok?: boolean; probe?: OriginalCcProbeResult }>(tabId, {
       type: 'CONTENT_START_CC_MONITOR',
       sourceLanguage: settings.sourceLanguage,
     });
+
+    if (tokenAtStart !== sessionToken || activeTabId !== tabId) {
+      return currentStatus;
+    }
 
     const probe: OriginalCcProbeResult = monitorRes?.probe ?? {
       hasTrack: false,
@@ -361,28 +217,16 @@ async function handleStartCapture(requestedTabId?: number): Promise<SessionStatu
       hasDomCaption: false,
     };
 
-    const action = sourceController.handleInitialProbe(probe);
-    if (action.kind === 'use_original_cc') {
-      broadcastStatus(action.status);
-      if (action.startWatchdog) {
-        scheduleTrackWatchdog(tabId, tokenAtStart);
-      }
-      if (probe.initialText) {
-        void processOriginalCcText(tabId, probe.initialText, probe.trackLanguage);
-      }
-      return currentStatus;
-    }
+    const status = deriveNativeCcStatus(tabId, probe);
+    broadcastStatus(status);
 
-    if (action.kind === 'start_speech_fallback') {
-      broadcastStatus(action.status);
-      await startSpeechFallback(tabId, tokenAtStart);
-      return currentStatus;
+    if (probe.initialText) {
+      void processNativeCaption(tabId, probe.initialText, probe.trackLanguage);
     }
 
     return currentStatus;
   } catch (err) {
-    sourceController.stopSession();
-    clearTrackWatchdog();
+    activeTabId = null;
     const errorMessage =
       err instanceof Error ? err.message : 'Unable to start captions on this tab.';
     const errorStatus: SessionStatus = {
@@ -398,13 +242,10 @@ async function handleStartCapture(requestedTabId?: number): Promise<SessionStatu
 }
 
 async function handleStopCapture(): Promise<SessionStatus> {
-  const previousTabId = sourceController.getActiveTabId() ?? currentStatus.tabId;
+  const previousTabId = activeTabId ?? currentStatus.tabId;
   sessionToken++;
-  clearTrackWatchdog();
-  sourceController.stopSession();
-  originalCcState.reset();
-
-  await teardownOffscreenDocument();
+  activeTabId = null;
+  captionState.reset();
 
   if (previousTabId !== null) {
     await sendToTab(previousTabId, { type: 'CONTENT_STOP' });
@@ -414,7 +255,7 @@ async function handleStopCapture(): Promise<SessionStatus> {
     active: false,
     tabId: null,
     phase: 'idle',
-    message: 'Ready',
+    message: STATUS_READY,
   };
   broadcastStatus(idleStatus);
   return idleStatus;
@@ -423,8 +264,7 @@ async function handleStopCapture(): Promise<SessionStatus> {
 async function handleSettingsUpdated(settings: ExtensionSettings): Promise<void> {
   cachedSettings = settings;
 
-  const activeTabId = sourceController.getActiveTabId();
-  if (sourceController.isActive() && activeTabId !== null) {
+  if (activeTabId !== null) {
     await sendToTab(activeTabId, {
       type: 'CONTENT_UPDATE_STYLE',
       fontSize: settings.fontSize,
@@ -434,20 +274,9 @@ async function handleSettingsUpdated(settings: ExtensionSettings): Promise<void>
       sourceLanguage: settings.sourceLanguage,
     });
   }
-
-  if (sourceController.getActiveSource() === 'speech' && (await hasOffscreenDocument())) {
-    try {
-      await chrome.runtime.sendMessage({
-        type: 'OFFSCREEN_UPDATE_SETTINGS',
-        settings,
-      } satisfies RuntimeMessage);
-    } catch {
-      // Ignore if offscreen not listening
-    }
-  }
 }
 
-// Keep background and active pipelines synced even if the popup closes immediately after saving.
+// Keep background and active tab synced even if the popup closes immediately after saving.
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== 'local') return;
   if (!(STORAGE_KEY in changes) && !(API_KEY_STORAGE_KEY in changes)) return;
@@ -487,9 +316,7 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
 
     case 'ORIGINAL_CC_TEXT': {
       const senderTabId = sender.tab?.id;
-      const activeTabId = sourceController.getActiveTabId();
       if (
-        !sourceController.isActive() ||
         activeTabId === null ||
         (typeof senderTabId === 'number' && senderTabId !== activeTabId)
       ) {
@@ -497,24 +324,23 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
         return false;
       }
 
-      clearTrackWatchdog();
-      const action = sourceController.handleOriginalCcText();
-      if (action.kind === 'switch_to_original_cc') {
-        broadcastStatus(action.status);
-        void teardownOffscreenDocument();
+      if (currentStatus.phase !== 'listening') {
+        broadcastStatus({
+          active: true,
+          tabId: activeTabId,
+          phase: 'listening',
+          message: STATUS_LISTENING,
+        });
       }
-      if (action.kind === 'switch_to_original_cc' || action.kind === 'process_original_cc') {
-        void processOriginalCcText(activeTabId, message.text, message.trackLanguage);
-      }
+
+      void processNativeCaption(activeTabId, message.text, message.trackLanguage);
       sendResponse({ ok: true });
       return false;
     }
 
     case 'ORIGINAL_CC_STATUS': {
       const senderTabId = sender.tab?.id;
-      const activeTabId = sourceController.getActiveTabId();
       if (
-        !sourceController.isActive() ||
         activeTabId === null ||
         (typeof senderTabId === 'number' && senderTabId !== activeTabId)
       ) {
@@ -522,63 +348,24 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
         return false;
       }
 
-      if (message.available && message.hasLoadedCues) {
-        clearTrackWatchdog();
-      }
-
-      const action = sourceController.handleOriginalCcStatus(
-        message.available,
-        Boolean(message.hasLoadedCues),
-      );
-      if (action.kind === 'switch_to_original_cc') {
-        clearTrackWatchdog();
-        broadcastStatus(action.status);
-        void teardownOffscreenDocument();
-      } else if (action.kind === 'switch_to_speech') {
-        const tokenAtSwitch = sessionToken;
-        broadcastStatus(action.status);
-        void startSpeechFallback(activeTabId, tokenAtSwitch);
-      }
-
-      sendResponse({ ok: true });
-      return false;
-    }
-
-    case 'STATUS_UPDATE': {
-      // Ignore stale status messages from offscreen if we switched to Original CC or stopped
-      if (
-        message.status.source === 'speech' &&
-        (!sourceController.isActive() || sourceController.getActiveSource() !== 'speech')
-      ) {
-        sendResponse({ ok: true });
-        return false;
-      }
-
-      currentStatus = message.status;
-      if (message.status.tabId !== null) {
-        void sendToTab(message.status.tabId, {
-          type: 'CONTENT_STATUS',
-          status: message.status,
+      if (message.available) {
+        if (currentStatus.phase !== 'listening') {
+          broadcastStatus({
+            active: true,
+            tabId: activeTabId,
+            phase: 'listening',
+            message: STATUS_LISTENING,
+          });
+        }
+      } else if (currentStatus.phase !== 'waiting') {
+        broadcastStatus({
+          active: true,
+          tabId: activeTabId,
+          phase: 'waiting',
+          message: STATUS_WAITING,
         });
       }
-      sendResponse({ ok: true });
-      return false;
-    }
 
-    case 'CAPTION_UPDATE': {
-      if (
-        !sourceController.isActive() ||
-        sourceController.getActiveSource() !== 'speech' ||
-        sourceController.getActiveTabId() !== message.tabId
-      ) {
-        sendResponse({ ok: true });
-        return false;
-      }
-
-      void sendToTab(message.tabId, {
-        type: 'CONTENT_SHOW_CAPTION',
-        caption: message.caption,
-      });
       sendResponse({ ok: true });
       return false;
     }
@@ -589,13 +376,13 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  if (sourceController.isActive() && sourceController.getActiveTabId() === tabId) {
+  if (activeTabId === tabId) {
     void handleStopCapture();
   }
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  if (!sourceController.isActive() || sourceController.getActiveTabId() !== tabId) return;
+  if (activeTabId !== tabId) return;
 
   if (changeInfo.status === 'complete') {
     if (isRestrictedUrl(tab.url)) {
@@ -604,7 +391,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     }
 
     const tokenAtNav = sessionToken;
-    // Re-inject overlay and CC monitor after full page navigation
+    // Re-inject overlay and native CC monitor after full page navigation
     void (async () => {
       try {
         const settings = await getLatestSettings();
@@ -618,33 +405,20 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
           sourceLanguage: settings.sourceLanguage,
         });
 
-        if (tokenAtNav !== sessionToken || !sourceController.isActive()) return;
+        if (tokenAtNav !== sessionToken || activeTabId !== tabId) return;
 
-        const probe = monitorRes?.probe;
-        if (probe && (probe.hasDomCaption || probe.hasLoadedCues || probe.hasTrack)) {
-          const action = sourceController.handleOriginalCcStatus(
-            true,
-            probe.hasDomCaption || probe.hasLoadedCues,
-          );
-          if (action.kind === 'switch_to_original_cc') {
-            broadcastStatus(action.status);
-            void teardownOffscreenDocument();
-          }
-          if (probe.initialText) {
-            void processOriginalCcText(tabId, probe.initialText, probe.trackLanguage);
-          }
-        } else if (sourceController.getActiveSource() === 'original_cc') {
-          const action = sourceController.handleOriginalCcStatus(false, false);
-          if (action.kind === 'switch_to_speech') {
-            broadcastStatus(action.status);
-            void startSpeechFallback(tabId, tokenAtNav);
-          }
+        const probe: OriginalCcProbeResult = monitorRes?.probe ?? {
+          hasTrack: false,
+          hasLoadedCues: false,
+          hasDomCaption: false,
+        };
+
+        const status = deriveNativeCcStatus(tabId, probe);
+        broadcastStatus(status);
+
+        if (probe.initialText) {
+          void processNativeCaption(tabId, probe.initialText, probe.trackLanguage);
         }
-
-        await sendToTab(tabId, {
-          type: 'CONTENT_STATUS',
-          status: currentStatus,
-        });
       } catch {
         // Ignore transient injection errors
       }

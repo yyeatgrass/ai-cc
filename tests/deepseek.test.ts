@@ -4,22 +4,23 @@ import {
   buildDeepSeekSystemPrompt,
   buildDeepSeekUserPrompt,
   parseDeepSeekContent,
-  processTranscriptWithDeepSeek,
+  processCaptionWithDeepSeek,
 } from '../src/lib/deepseek';
 
 describe('DeepSeek prompt builders & response parser', () => {
   it('builds mode-specific system prompts and includes sourceLanguage when specified', () => {
     expect(buildDeepSeekSystemPrompt('bilingual', 'zh-CN')).toContain('Simplified Chinese');
     expect(buildDeepSeekSystemPrompt('bilingual', 'zh-CN')).toContain('"translated"');
+    expect(buildDeepSeekSystemPrompt('bilingual', 'zh-CN')).toContain('closed-caption snippet');
     expect(buildDeepSeekSystemPrompt('translated_only', 'ja')).toContain('Japanese');
     expect(buildDeepSeekSystemPrompt('cleanup_only', 'zh-CN')).toContain('"cleaned"');
 
-    const withSource = buildDeepSeekSystemPrompt('bilingual', 'zh-CN', 'ja', 'original_cc');
+    const withSource = buildDeepSeekSystemPrompt('bilingual', 'zh-CN', 'ja');
     expect(withSource).toContain('Japanese (ja)');
     expect(withSource).toContain('from Japanese');
     expect(withSource).toContain('closed-caption snippet');
 
-    const autoSource = buildDeepSeekSystemPrompt('bilingual', 'zh-CN', 'auto', 'speech');
+    const autoSource = buildDeepSeekSystemPrompt('bilingual', 'zh-CN', 'auto');
     expect(autoSource).not.toContain('Auto-detect');
   });
 
@@ -76,11 +77,11 @@ describe('DeepSeek prompt builders & response parser', () => {
   });
 });
 
-describe('processTranscriptWithDeepSeek', () => {
-  it('gracefully falls back to raw transcript when API key is missing', async () => {
+describe('processCaptionWithDeepSeek', () => {
+  it('gracefully falls back to native caption when API key is missing', async () => {
     const fetchSpy = vi.fn();
-    const res = await processTranscriptWithDeepSeek({
-      rawTranscript: 'hello from whisper',
+    const res = await processCaptionWithDeepSeek({
+      rawText: 'hello from native captions',
       apiKey: '   ',
       mode: 'bilingual',
       targetLanguage: 'zh-CN',
@@ -89,8 +90,8 @@ describe('processTranscriptWithDeepSeek', () => {
 
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(res.isFallback).toBe(true);
-    expect(res.cleanedOriginal).toBe('hello from whisper');
-    expect(res.note).toContain('no DeepSeek API key');
+    expect(res.cleanedOriginal).toBe('hello from native captions');
+    expect(res.note).toBe('Native CC (no DeepSeek API key)');
   });
 
   it('sends expected DeepSeek chat/completions payload and parses bilingual output', async () => {
@@ -112,8 +113,8 @@ describe('processTranscriptWithDeepSeek', () => {
       );
     });
 
-    const res = await processTranscriptWithDeepSeek({
-      rawTranscript: 'welcome to the demo',
+    const res = await processCaptionWithDeepSeek({
+      rawText: 'welcome to the demo',
       apiKey: 'sk-test-key',
       mode: 'bilingual',
       targetLanguage: 'zh-CN',
@@ -138,7 +139,7 @@ describe('processTranscriptWithDeepSeek', () => {
     });
   });
 
-  it('includes sourceLanguage in DeepSeek request and uses Original CC fallback label', async () => {
+  it('includes sourceLanguage in DeepSeek request', async () => {
     const fetchSpy = vi.fn(async () => {
       return new Response(
         JSON.stringify({
@@ -157,13 +158,12 @@ describe('processTranscriptWithDeepSeek', () => {
       );
     });
 
-    const res = await processTranscriptWithDeepSeek({
-      rawTranscript: 'こんにちは、みなさん。',
+    const res = await processCaptionWithDeepSeek({
+      rawText: 'こんにちは、みなさん。',
       apiKey: 'sk-test-key',
       mode: 'bilingual',
       sourceLanguage: 'ja',
       targetLanguage: 'zh-CN',
-      inputSource: 'original_cc',
       fetchImpl: fetchSpy as unknown as typeof fetch,
     });
 
@@ -171,18 +171,6 @@ describe('processTranscriptWithDeepSeek', () => {
     const body = JSON.parse(init.body as string);
     expect(body.messages[0].content).toContain('Japanese (ja)');
     expect(res.translated).toBe('大家好。');
-
-    const noKey = await processTranscriptWithDeepSeek({
-      rawTranscript: 'Original subtitle line',
-      apiKey: '',
-      mode: 'bilingual',
-      sourceLanguage: 'en',
-      targetLanguage: 'zh-CN',
-      inputSource: 'original_cc',
-      fetchImpl: fetchSpy as unknown as typeof fetch,
-    });
-    expect(noKey.isFallback).toBe(true);
-    expect(noKey.note).toBe('Original CC (no DeepSeek API key)');
   });
 
   it('gracefully falls back on HTTP errors with status details', async () => {
@@ -193,8 +181,8 @@ describe('processTranscriptWithDeepSeek', () => {
       );
     });
 
-    const res = await processTranscriptWithDeepSeek({
-      rawTranscript: 'testing fallback',
+    const res = await processCaptionWithDeepSeek({
+      rawText: 'testing fallback',
       apiKey: 'sk-bad',
       mode: 'bilingual',
       targetLanguage: 'zh-CN',
@@ -203,6 +191,7 @@ describe('processTranscriptWithDeepSeek', () => {
 
     expect(res.isFallback).toBe(true);
     expect(res.cleanedOriginal).toBe('testing fallback');
+    expect(res.note).toContain('Native CC');
     expect(res.note).toContain('401');
     expect(res.note).toContain('Invalid API key');
   });
@@ -212,8 +201,8 @@ describe('processTranscriptWithDeepSeek', () => {
       throw new Error('Failed to fetch');
     });
 
-    const res = await processTranscriptWithDeepSeek({
-      rawTranscript: 'offline audio line',
+    const res = await processCaptionWithDeepSeek({
+      rawText: 'offline caption line',
       apiKey: 'sk-test',
       mode: 'translated_only',
       targetLanguage: 'zh-CN',
@@ -221,7 +210,8 @@ describe('processTranscriptWithDeepSeek', () => {
     });
 
     expect(res.isFallback).toBe(true);
-    expect(res.cleanedOriginal).toBe('offline audio line');
+    expect(res.cleanedOriginal).toBe('offline caption line');
+    expect(res.note).toContain('Native CC');
     expect(res.note).toContain('Failed to fetch');
   });
 });

@@ -1,4 +1,5 @@
-import { matchesLanguageTag } from './constants';
+import type { OriginalCcProbeResult, SessionStatus } from '../types/protocol';
+import { STATUS_LISTENING, STATUS_WAITING, matchesLanguageTag } from './constants';
 
 export const AI_CC_HOST_ID = 'ai-cc-overlay-host';
 
@@ -401,7 +402,9 @@ export function extractDomCaptionText(
     }
   }
 
-  // 2. Fall back to generic [class*="caption"] / [class*="subtitle"] overlays near the video
+  // 2. Fall back to generic [class*="caption"] / [class*="subtitle"] overlays near the active video
+  if (!videoRect) return null;
+
   let genericMatches: DomElementLike[] = [];
   try {
     genericMatches = Array.from(root.querySelectorAll(GENERIC_CAPTION_SELECTOR));
@@ -413,7 +416,7 @@ export function extractDomCaptionText(
     if (isIgnoredCaptionElement(el)) return false;
     if (!isElementVisible(el, computedStyleFn)) return false;
 
-    if (videoRect && typeof el.getBoundingClientRect === 'function') {
+    if (typeof el.getBoundingClientRect === 'function') {
       const rect = el.getBoundingClientRect();
       if (!rectsOverlap(rect, videoRect)) {
         return false;
@@ -527,4 +530,33 @@ export class OriginalCaptionDeduplicator {
     this.lastFullKey = '';
     this.lastLines = [];
   }
+}
+
+/**
+ * Derives the active session status from an initial or post-navigation native CC probe.
+ * Returns a non-error waiting status when captions are not yet visible/enabled so monitoring stays active.
+ */
+export function deriveNativeCcStatus(
+  tabId: number,
+  probe: OriginalCcProbeResult,
+): SessionStatus {
+  const hasNativeCc =
+    probe.hasDomCaption ||
+    probe.hasLoadedCues ||
+    probe.hasTrack ||
+    Boolean(probe.initialText && probe.initialText.trim().length > 0);
+
+  return hasNativeCc
+    ? {
+        active: true,
+        tabId,
+        phase: 'listening',
+        message: STATUS_LISTENING,
+      }
+    : {
+        active: true,
+        tabId,
+        phase: 'waiting',
+        message: STATUS_WAITING,
+      };
 }

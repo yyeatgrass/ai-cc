@@ -13,7 +13,7 @@
           <div class="brand-badge">CC</div>
           <div>
             <h1 class="brand-title">AI CC</h1>
-            <p class="brand-subtitle">Original CC First + Whisper Fallback</p>
+            <p class="brand-subtitle">Native Caption Translation with DeepSeek</p>
           </div>
         </div>
         <span id="stateBadge" class="badge badge-idle">Idle</span>
@@ -28,14 +28,7 @@
       <section id="statusCard" class="status-card" aria-live="polite">
         <div class="status-row">
           <span id="statusDot" class="status-dot dot-idle"></span>
-          <span id="statusMessage" class="status-message">Ready (Original CC first, Whisper fallback)</span>
-          <span id="sourceChip" class="source-chip hidden"></span>
-        </div>
-        <div id="progressWrap" class="progress-wrap hidden">
-          <div class="progress-track">
-            <div id="progressFill" class="progress-fill" style="width: 0%"></div>
-          </div>
-          <span id="progressLabel" class="progress-label">0%</span>
+          <span id="statusMessage" class="status-message">Ready — Translates native video captions</span>
         </div>
         <p id="statusDetail" class="status-detail hidden"></p>
       </section>
@@ -62,7 +55,7 @@
             </button>
           </div>
           <p class="field-hint">
-            Auto-saved locally on this device. Without a key, original/raw captions are shown.
+            Auto-saved locally on this device. Without a key, native captions are shown as-is.
           </p>
         </div>
 
@@ -81,12 +74,6 @@
             <label for="languageSelect">Target Language</label>
             <select id="languageSelect"></select>
           </div>
-        </div>
-
-        <div class="field">
-          <label for="modelSelect">Whisper Model (Speech Fallback)</label>
-          <select id="modelSelect"></select>
-          <p id="modelHint" class="field-hint"></p>
         </div>
 
         <div class="field">

@@ -247,6 +247,19 @@ function initOverlayController(): void {
           border-radius: 999px;
           background: #38bdf8;
           box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.25);
+          flex-shrink: 0;
+        }
+        .cc-dot.dot-live {
+          background: #22c55e;
+          box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.25);
+        }
+        .cc-dot.dot-waiting {
+          background: #f59e0b;
+          box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.25);
+        }
+        .cc-dot.dot-error {
+          background: #ef4444;
+          box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.25);
         }
       </style>
       <div class="cc-box hidden" part="box" title="Drag to reposition. Double-click to reset position.">
@@ -469,7 +482,9 @@ function initOverlayController(): void {
       for (const [track, previousMode] of Array.from(modifiedTrackModes.entries())) {
         if (keepTrack && track === keepTrack) continue;
         try {
-          track.mode = previousMode;
+          if (track.mode === 'hidden') {
+            track.mode = previousMode;
+          }
         } catch {
           // Ignore if video/track was torn down
         }
@@ -726,15 +741,26 @@ function initOverlayController(): void {
     ensureOverlayElements();
     if (!boxEl || !statusPillEl || !primaryEl || !secondaryEl || !noteEl) return;
 
-    // Show status pill inside the overlay while warming up or before the first caption arrives
-    if (!hasCaption || status.phase === 'loading_model' || status.phase === 'error') {
+    // Show status pill inside the overlay while waiting for native captions or before the first caption arrives
+    if (!hasCaption || status.phase === 'waiting' || status.phase === 'error') {
       boxEl.classList.remove('hidden', 'stale');
       statusPillEl.classList.remove('hidden');
+      const dotEl = statusPillEl.querySelector('.cc-dot');
+      if (dotEl) {
+        dotEl.className =
+          status.phase === 'listening'
+            ? 'cc-dot dot-live'
+            : status.phase === 'waiting'
+              ? 'cc-dot dot-waiting'
+              : status.phase === 'error'
+                ? 'cc-dot dot-error'
+                : 'cc-dot';
+      }
       const textEl = statusPillEl.querySelector('.cc-status-text');
       if (textEl) {
         textEl.textContent = status.error ? `${status.message}: ${status.error}` : status.message;
       }
-      if (!hasCaption) {
+      if (!hasCaption || status.phase === 'waiting') {
         primaryEl.textContent = '';
         secondaryEl.textContent = '';
         noteEl.textContent = '';

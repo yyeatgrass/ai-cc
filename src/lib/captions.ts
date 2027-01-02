@@ -1,4 +1,4 @@
-import type { CaptionMode, CaptionPayload, CaptionSource } from '../types/protocol';
+import type { CaptionMode, CaptionPayload } from '../types/protocol';
 import type { DeepSeekProcessResult } from './deepseek';
 
 const NOISE_PATTERNS: readonly RegExp[] = [
@@ -9,10 +9,10 @@ const NOISE_PATTERNS: readonly RegExp[] = [
 ];
 
 /**
- * Normalizes raw Whisper output and rejects common silence/hallucination artifacts.
- * Returns empty string if the utterance should be skipped.
+ * Normalizes a caption snippet and filters non-speech markers or punctuation-only lines.
+ * Returns empty string if the snippet should be skipped.
  */
-export function normalizeWhisperTranscript(raw: string): string {
+export function normalizeCaptionText(raw: string): string {
   const collapsed = raw.replace(/\s+/g, ' ').trim();
   if (!collapsed) return '';
 
@@ -26,17 +26,16 @@ export function normalizeWhisperTranscript(raw: string): string {
 }
 
 /**
- * Formats a processed transcript into a display-ready CaptionPayload for the chosen mode.
+ * Formats a processed caption into a display-ready CaptionPayload for the chosen mode.
  */
 export function formatCaptionPayload(params: {
   id: number;
   timestamp: number;
   mode: CaptionMode;
-  source?: CaptionSource;
   rawText: string;
   processed: DeepSeekProcessResult;
 }): CaptionPayload {
-  const { id, timestamp, mode, source, rawText, processed } = params;
+  const { id, timestamp, mode, rawText, processed } = params;
   const cleaned = processed.cleanedOriginal.trim() || rawText.trim();
   const translated = processed.translated.trim();
 
@@ -45,7 +44,6 @@ export function formatCaptionPayload(params: {
       id,
       timestamp,
       mode,
-      ...(source ? { source } : {}),
       primaryText: rawText.trim(),
       rawText: rawText.trim(),
       note: processed.note,
@@ -58,7 +56,6 @@ export function formatCaptionPayload(params: {
       id,
       timestamp,
       mode,
-      ...(source ? { source } : {}),
       primaryText: cleaned,
       rawText: rawText.trim(),
       isFallback: false,
@@ -70,7 +67,6 @@ export function formatCaptionPayload(params: {
       id,
       timestamp,
       mode,
-      ...(source ? { source } : {}),
       primaryText: translated || cleaned,
       rawText: rawText.trim(),
       isFallback: false,
@@ -86,7 +82,6 @@ export function formatCaptionPayload(params: {
     id,
     timestamp,
     mode,
-    ...(source ? { source } : {}),
     primaryText: hasDistinctTranslation ? translated : cleaned,
     secondaryText: hasDistinctTranslation ? cleaned : undefined,
     rawText: rawText.trim(),
@@ -96,7 +91,7 @@ export function formatCaptionPayload(params: {
 
 /**
  * Tracks caption sequence IDs, rolling continuity context for DeepSeek,
- * and suppresses consecutive duplicate Whisper transcripts.
+ * and suppresses consecutive duplicate captions.
  */
 export class CaptionStateManager {
   private nextId = 1;
@@ -110,11 +105,11 @@ export class CaptionStateManager {
   }
 
   /**
-   * Validates and deduplicates a raw Whisper transcript before sending to DeepSeek.
-   * Returns normalized text or null if the utterance is noise or a back-to-back duplicate.
+   * Validates and deduplicates a caption before sending to DeepSeek.
+   * Returns normalized text or null if the text is noise or a back-to-back duplicate.
    */
-  acceptRawTranscript(raw: string): string | null {
-    const normalized = normalizeWhisperTranscript(raw);
+  acceptCaptionText(raw: string): string | null {
+    const normalized = normalizeCaptionText(raw);
     if (!normalized) return null;
 
     const dedupeKey = normalized.toLowerCase();
@@ -134,20 +129,18 @@ export class CaptionStateManager {
   }
 
   /**
-   * Commits a processed transcript into the latest CaptionPayload and updates rolling context.
+   * Commits a processed caption into the latest CaptionPayload and updates rolling context.
    */
   commit(
     rawText: string,
     mode: CaptionMode,
     processed: DeepSeekProcessResult,
     timestamp = Date.now(),
-    source?: CaptionSource,
   ): CaptionPayload {
     const payload = formatCaptionPayload({
       id: this.nextId++,
       timestamp,
       mode,
-      source,
       rawText,
       processed,
     });

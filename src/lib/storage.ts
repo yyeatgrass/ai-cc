@@ -1,15 +1,13 @@
-import type { CaptionMode, ExtensionSettings, WhisperModelId } from '../types/protocol';
+import type { CaptionMode, ExtensionSettings } from '../types/protocol';
 import {
   API_KEY_STORAGE_KEY,
   CAPTION_MODES,
   DEFAULT_SETTINGS,
   SOURCE_LANGUAGES,
   STORAGE_KEY,
-  WHISPER_MODELS,
 } from './constants';
 
 const VALID_MODES = new Set<CaptionMode>(CAPTION_MODES.map((m) => m.value));
-const VALID_MODELS = new Set<WhisperModelId>(WHISPER_MODELS.map((m) => m.id));
 const VALID_SOURCE_LANGUAGES = new Set<string>(SOURCE_LANGUAGES.map((l) => l.code));
 
 let writeQueue: Promise<unknown> = Promise.resolve();
@@ -27,11 +25,6 @@ export function sanitizeSettings(
     raw?.captionMode && VALID_MODES.has(raw.captionMode)
       ? raw.captionMode
       : DEFAULT_SETTINGS.captionMode;
-
-  const whisperModel =
-    raw?.whisperModel && VALID_MODELS.has(raw.whisperModel)
-      ? raw.whisperModel
-      : DEFAULT_SETTINGS.whisperModel;
 
   const rawSourceLang =
     typeof raw?.sourceLanguage === 'string' ? raw.sourceLanguage.trim() : '';
@@ -57,7 +50,6 @@ export function sanitizeSettings(
     sourceLanguage,
     targetLanguage,
     captionMode,
-    whisperModel,
     fontSize,
   };
 }

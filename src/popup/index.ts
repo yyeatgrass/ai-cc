@@ -2,7 +2,6 @@ import {
   CAPTION_MODES,
   SOURCE_LANGUAGES,
   TARGET_LANGUAGES,
-  WHISPER_MODELS,
 } from '../lib/constants';
 import { loadSettings, saveApiKey, saveSettings } from '../lib/storage';
 import type {
@@ -10,7 +9,6 @@ import type {
   ExtensionSettings,
   RuntimeMessage,
   SessionStatus,
-  WhisperModelId,
 } from '../types/protocol';
 
 function getElement<T extends HTMLElement>(id: string): T {
@@ -25,10 +23,6 @@ const stateBadge = getElement<HTMLSpanElement>('stateBadge');
 const toggleBtn = getElement<HTMLButtonElement>('toggleBtn');
 const statusDot = getElement<HTMLSpanElement>('statusDot');
 const statusMessage = getElement<HTMLSpanElement>('statusMessage');
-const sourceChip = getElement<HTMLSpanElement>('sourceChip');
-const progressWrap = getElement<HTMLDivElement>('progressWrap');
-const progressFill = getElement<HTMLDivElement>('progressFill');
-const progressLabel = getElement<HTMLSpanElement>('progressLabel');
 const statusDetail = getElement<HTMLParagraphElement>('statusDetail');
 
 const settingsForm = getElement<HTMLFormElement>('settingsForm');
@@ -39,8 +33,6 @@ const saveKeyBtn = getElement<HTMLButtonElement>('saveKeyBtn');
 const modeSelect = getElement<HTMLSelectElement>('modeSelect');
 const sourceLanguageSelect = getElement<HTMLSelectElement>('sourceLanguageSelect');
 const languageSelect = getElement<HTMLSelectElement>('languageSelect');
-const modelSelect = getElement<HTMLSelectElement>('modelSelect');
-const modelHint = getElement<HTMLParagraphElement>('modelHint');
 const fontSizeInput = getElement<HTMLInputElement>('fontSizeInput');
 const fontSizeValue = getElement<HTMLSpanElement>('fontSizeValue');
 
@@ -50,7 +42,7 @@ let currentStatus: SessionStatus = {
   active: false,
   tabId: null,
   phase: 'idle',
-  message: 'Ready (Original CC first, Whisper fallback)',
+  message: 'Ready — Translates native video captions',
 };
 let savedBadgeTimer: number | null = null;
 
@@ -75,18 +67,6 @@ function populateSelectOptions(): void {
     opt.textContent = lang.label;
     languageSelect.appendChild(opt);
   }
-
-  for (const model of WHISPER_MODELS) {
-    const opt = document.createElement('option');
-    opt.value = model.id;
-    opt.textContent = model.label;
-    modelSelect.appendChild(opt);
-  }
-}
-
-function updateModelHint(modelId: WhisperModelId): void {
-  const found = WHISPER_MODELS.find((m) => m.id === modelId);
-  modelHint.textContent = found ? found.description : '';
 }
 
 function showApiKeyIndicator(text: string, transient = false): void {
@@ -126,8 +106,6 @@ function applySettingsToForm(settings: ExtensionSettings): void {
   sourceLanguageSelect.value = settings.sourceLanguage;
   languageSelect.value = settings.targetLanguage;
   languageSelect.disabled = settings.captionMode === 'cleanup_only';
-  modelSelect.value = settings.whisperModel;
-  updateModelHint(settings.whisperModel);
   fontSizeInput.value = String(settings.fontSize);
   fontSizeValue.textContent = `${settings.fontSize}px`;
 }
@@ -151,27 +129,19 @@ function renderStatus(status: SessionStatus): void {
   statusDot.className = 'status-dot';
 
   switch (status.phase) {
-    case 'detecting':
-    case 'loading_model':
     case 'starting':
       stateBadge.classList.add('badge-loading');
-      stateBadge.textContent =
-        status.phase === 'detecting'
-          ? 'Detecting'
-          : status.phase === 'loading_model'
-            ? 'Loading'
-            : 'Starting';
+      stateBadge.textContent = 'Starting';
       statusDot.classList.add('dot-loading');
       break;
+    case 'waiting':
+      stateBadge.classList.add('badge-waiting');
+      stateBadge.textContent = 'Waiting';
+      statusDot.classList.add('dot-waiting');
+      break;
     case 'listening':
-    case 'transcribing':
       stateBadge.classList.add('badge-live');
-      stateBadge.textContent =
-        status.source === 'original_cc'
-          ? 'Original CC'
-          : status.phase === 'transcribing'
-            ? 'Transcribing'
-            : 'Whisper';
+      stateBadge.textContent = 'Native CC';
       statusDot.classList.add('dot-live');
       break;
     case 'error':
@@ -186,26 +156,7 @@ function renderStatus(status: SessionStatus): void {
       break;
   }
 
-  statusMessage.textContent = status.message || 'Ready';
-
-  if (status.active && status.source) {
-    sourceChip.className =
-      status.source === 'original_cc'
-        ? 'source-chip source-chip-cc'
-        : 'source-chip source-chip-speech';
-    sourceChip.textContent = status.source === 'original_cc' ? 'Original CC' : 'Speech / Whisper';
-  } else {
-    sourceChip.className = 'source-chip hidden';
-    sourceChip.textContent = '';
-  }
-
-  if (status.phase === 'loading_model' && typeof status.modelProgress === 'number') {
-    progressWrap.classList.remove('hidden');
-    progressFill.style.width = `${status.modelProgress}%`;
-    progressLabel.textContent = `${status.modelProgress}%`;
-  } else {
-    progressWrap.classList.add('hidden');
-  }
+  statusMessage.textContent = status.message || 'Ready — Translates native video captions';
 
   if (status.error) {
     statusDetail.textContent = status.error;
@@ -236,7 +187,6 @@ async function broadcastSettings(settings: ExtensionSettings): Promise<void> {
 async function persistAndBroadcast(partial: Partial<ExtensionSettings>): Promise<void> {
   const updated = await saveSettings(partial);
   languageSelect.disabled = updated.captionMode === 'cleanup_only';
-  updateModelHint(updated.whisperModel);
   await broadcastSettings(updated);
 }
 
@@ -280,7 +230,7 @@ async function init(): Promise<void> {
   toggleBtn.addEventListener('click', async () => {
     toggleBtn.disabled = true;
     try {
-      // Ensure any just-pasted API key is persisted before starting capture
+      // Ensure any just-pasted API key is persisted before starting
       await persistApiKey(false);
 
       const isStoppingCurrent =
@@ -344,10 +294,6 @@ async function init(): Promise<void> {
 
   languageSelect.addEventListener('change', () => {
     void persistAndBroadcast({ targetLanguage: languageSelect.value });
-  });
-
-  modelSelect.addEventListener('change', () => {
-    void persistAndBroadcast({ whisperModel: modelSelect.value as WhisperModelId });
   });
 
   fontSizeInput.addEventListener('input', () => {

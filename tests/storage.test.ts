@@ -4,7 +4,6 @@ import {
   DEFAULT_SETTINGS,
   STORAGE_KEY,
   getSourceLanguagePromptName,
-  getWhisperLanguage,
   matchesLanguageTag,
 } from '../src/lib/constants';
 import { loadSettings, sanitizeSettings, saveApiKey, saveSettings } from '../src/lib/storage';
@@ -96,11 +95,12 @@ describe('settings & DeepSeek API key persistence (chrome.storage.local)', () =>
     expect(loaded.deepseekApiKey).toBe('sk-saved-before-popup-close');
   });
 
-  it('maintains backward compatibility with legacy STORAGE_KEY-only records and supports clearing key', async () => {
+  it('maintains backward compatibility with legacy STORAGE_KEY records and supports clearing key', async () => {
     const { local } = createMockLocalStorage({
       [STORAGE_KEY]: {
         deepseekApiKey: 'sk-legacy-key',
         targetLanguage: 'ko',
+        whisperModel: 'Xenova/whisper-tiny',
       },
     });
     (globalThis as { chrome?: unknown }).chrome = { storage: { local } };
@@ -109,6 +109,7 @@ describe('settings & DeepSeek API key persistence (chrome.storage.local)', () =>
     expect(loaded.deepseekApiKey).toBe('sk-legacy-key');
     expect(loaded.sourceLanguage).toBe('auto');
     expect(loaded.targetLanguage).toBe('ko');
+    expect('whisperModel' in loaded).toBe(false);
 
     // Explicitly clearing the key persists empty string
     await saveApiKey('');
@@ -116,34 +117,26 @@ describe('settings & DeepSeek API key persistence (chrome.storage.local)', () =>
     expect(cleared.deepseekApiKey).toBe('');
   });
 
-  it('sanitizes invalid sourceLanguage, mode, model, and fontSize values safely', () => {
+  it('sanitizes invalid sourceLanguage, mode, and fontSize values safely', () => {
     const sanitized = sanitizeSettings({
       deepseekApiKey: '  sk-clean  ',
       sourceLanguage: 'invalid-lang',
       captionMode: 'bogus' as never,
-      whisperModel: 'unknown/model' as never,
       fontSize: 999,
     });
 
     expect(sanitized.deepseekApiKey).toBe('sk-clean');
     expect(sanitized.sourceLanguage).toBe('auto');
     expect(sanitized.captionMode).toBe(DEFAULT_SETTINGS.captionMode);
-    expect(sanitized.whisperModel).toBe(DEFAULT_SETTINGS.whisperModel);
     expect(sanitized.fontSize).toBe(36);
   });
 });
 
 describe('source language helpers', () => {
-  it('maps source languages to DeepSeek prompt names and Whisper language hints', () => {
+  it('maps source languages to DeepSeek prompt names', () => {
     expect(getSourceLanguagePromptName('auto')).toBeUndefined();
     expect(getSourceLanguagePromptName('ja')).toBe('Japanese');
     expect(getSourceLanguagePromptName('zh')).toBe('Chinese');
-
-    expect(getWhisperLanguage('auto')).toBeUndefined();
-    expect(getWhisperLanguage('en')).toBe('english');
-    expect(getWhisperLanguage('zh')).toBe('chinese');
-    expect(getWhisperLanguage('ja')).toBe('japanese');
-    expect(getWhisperLanguage('es-MX')).toBe('spanish');
   });
 
   it('matches BCP-47 track language tags against preferred source language', () => {

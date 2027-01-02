@@ -2,19 +2,14 @@
   "manifest_version": 3,
   "name": "AI CC - Real-Time Bilingual Closed Captions",
   "version": "0.1.0",
-  "description": "Real-time bilingual Closed Captions for any playing video using in-browser Whisper STT and DeepSeek translation.",
+  "description": "Real-time bilingual Closed Captions that detect and translate native video captions with DeepSeek.",
   "permissions": [
-    "tabCapture",
-    "offscreen",
     "activeTab",
     "storage",
     "scripting"
   ],
   "host_permissions": [
-    "https://api.deepseek.com/*",
-    "https://huggingface.co/*",
-    "https://*.huggingface.co/*",
-    "https://*.hf.co/*"
+    "https://api.deepseek.com/*"
   ],
   "action": {
     "default_title": "AI CC - Bilingual Captions",
@@ -33,8 +28,5 @@
   "background": {
     "service_worker": "background.js",
     "type": "module"
-  },
-  "content_security_policy": {
-    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
   }
 }
