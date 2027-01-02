@@ -1,4 +1,4 @@
-import type { CaptionMode, CaptionPayload } from '../types/protocol';
+import type { CaptionMode, CaptionPayload, CaptionSource } from '../types/protocol';
 import type { DeepSeekProcessResult } from './deepseek';
 
 const NOISE_PATTERNS: readonly RegExp[] = [
@@ -32,10 +32,11 @@ export function formatCaptionPayload(params: {
   id: number;
   timestamp: number;
   mode: CaptionMode;
+  source?: CaptionSource;
   rawText: string;
   processed: DeepSeekProcessResult;
 }): CaptionPayload {
-  const { id, timestamp, mode, rawText, processed } = params;
+  const { id, timestamp, mode, source, rawText, processed } = params;
   const cleaned = processed.cleanedOriginal.trim() || rawText.trim();
   const translated = processed.translated.trim();
 
@@ -44,6 +45,7 @@ export function formatCaptionPayload(params: {
       id,
       timestamp,
       mode,
+      ...(source ? { source } : {}),
       primaryText: rawText.trim(),
       rawText: rawText.trim(),
       note: processed.note,
@@ -56,6 +58,7 @@ export function formatCaptionPayload(params: {
       id,
       timestamp,
       mode,
+      ...(source ? { source } : {}),
       primaryText: cleaned,
       rawText: rawText.trim(),
       isFallback: false,
@@ -67,6 +70,7 @@ export function formatCaptionPayload(params: {
       id,
       timestamp,
       mode,
+      ...(source ? { source } : {}),
       primaryText: translated || cleaned,
       rawText: rawText.trim(),
       isFallback: false,
@@ -82,6 +86,7 @@ export function formatCaptionPayload(params: {
     id,
     timestamp,
     mode,
+    ...(source ? { source } : {}),
     primaryText: hasDistinctTranslation ? translated : cleaned,
     secondaryText: hasDistinctTranslation ? cleaned : undefined,
     rawText: rawText.trim(),
@@ -136,11 +141,13 @@ export class CaptionStateManager {
     mode: CaptionMode,
     processed: DeepSeekProcessResult,
     timestamp = Date.now(),
+    source?: CaptionSource,
   ): CaptionPayload {
     const payload = formatCaptionPayload({
       id: this.nextId++,
       timestamp,
       mode,
+      source,
       rawText,
       processed,
     });

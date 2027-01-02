@@ -1,4 +1,17 @@
-import type { CaptionPayload, RuntimeMessage, SessionStatus } from '../types/protocol';
+import {
+  AI_CC_HOST_ID,
+  OriginalCaptionDeduplicator,
+  extractActiveCuesText,
+  extractDomCaptionText,
+  isOwnOverlayNode,
+  selectBestTextTrack,
+} from '../lib/original-cc';
+import type {
+  CaptionPayload,
+  OriginalCcProbeResult,
+  RuntimeMessage,
+  SessionStatus,
+} from '../types/protocol';
 
 declare global {
   interface Window {
@@ -12,8 +25,9 @@ if (!window.__AI_CC_CONTENT_INITIALIZED__) {
 }
 
 function initOverlayController(): void {
-  const HOST_ID = 'ai-cc-overlay-host';
+  const HOST_ID = AI_CC_HOST_ID;
   const STALE_CAPTION_MS = 12_000;
+  const DOM_OBSERVER_DEBOUNCE_MS = 180;
 
   let hostEl: HTMLDivElement | null = null;
   let shadowRoot: ShadowRoot | null = null;
@@ -31,6 +45,18 @@ function initOverlayController(): void {
   let positionRaf: number | null = null;
   let resizeObserver: ResizeObserver | null = null;
   let observedVideo: HTMLVideoElement | null = null;
+
+  // Original CC monitor state
+  let ccMonitoring = false;
+  let preferredSourceLanguage = 'auto';
+  const ccDeduplicator = new OriginalCaptionDeduplicator();
+  let ccObservedVideo: HTMLVideoElement | null = null;
+  let ccActiveTrack: TextTrack | null = null;
+  const modifiedTrackModes = new Map<TextTrack, TextTrackMode>();
+  let isUpdatingTrackMode = false;
+  let ccMutationObserver: MutationObserver | null = null;
+  let ccDomScanTimer: number | null = null;
+  let ccHadAvailableSource = false;
 
   function findBestVideoElement(): HTMLVideoElement | null {
     const videos = Array.from(document.querySelectorAll('video'));
@@ -405,6 +431,291 @@ function initOverlayController(): void {
     });
   }
 
+  // --- Original CC detection & monitoring ---
+
+  function sendOriginalCcText(rawText: string, trackLanguage?: string): void {
+    if (!ccMonitoring) return;
+    const accepted = ccDeduplicator.accept(rawText);
+    if (!accepted) return;
+
+    ccHadAvailableSource = true;
+    const message: RuntimeMessage = {
+      type: 'ORIGINAL_CC_TEXT',
+      text: accepted,
+      ...(trackLanguage ? { trackLanguage } : {}),
+    };
+    chrome.runtime.sendMessage(message).catch(() => {
+      // Background worker may be waking
+    });
+  }
+
+  function sendOriginalCcStatus(available: boolean, hasLoadedCues?: boolean, detail?: string): void {
+    if (!ccMonitoring) return;
+    ccHadAvailableSource = available;
+    const message: RuntimeMessage = {
+      type: 'ORIGINAL_CC_STATUS',
+      available,
+      ...(typeof hasLoadedCues === 'boolean' ? { hasLoadedCues } : {}),
+      ...(detail ? { detail } : {}),
+    };
+    chrome.runtime.sendMessage(message).catch(() => {
+      // Background worker may be waking
+    });
+  }
+
+  function restoreModifiedTrackModes(keepTrack?: TextTrack | null): void {
+    isUpdatingTrackMode = true;
+    try {
+      for (const [track, previousMode] of Array.from(modifiedTrackModes.entries())) {
+        if (keepTrack && track === keepTrack) continue;
+        try {
+          track.mode = previousMode;
+        } catch {
+          // Ignore if video/track was torn down
+        }
+        modifiedTrackModes.delete(track);
+      }
+    } finally {
+      isUpdatingTrackMode = false;
+    }
+  }
+
+  const handleCueChange = (): void => {
+    if (!ccMonitoring || !ccActiveTrack) return;
+    const text = extractActiveCuesText(ccActiveTrack);
+    if (text) {
+      sendOriginalCcText(text, ccActiveTrack.language || undefined);
+    }
+  };
+
+  function detachActiveTrack(): void {
+    if (ccActiveTrack) {
+      ccActiveTrack.removeEventListener('cuechange', handleCueChange);
+      ccActiveTrack = null;
+    }
+  }
+
+  function bindBestTextTrack(video: HTMLVideoElement | null): TextTrack | null {
+    if (!video || !video.textTracks || video.textTracks.length === 0) {
+      detachActiveTrack();
+      restoreModifiedTrackModes();
+      return null;
+    }
+
+    const best = selectBestTextTrack(video.textTracks, preferredSourceLanguage);
+    if (!best) {
+      detachActiveTrack();
+      restoreModifiedTrackModes();
+      return null;
+    }
+
+    // Avoid detaching/re-toggling when the exact same track is already bound and readable
+    if (best === ccActiveTrack && best.mode !== 'disabled') {
+      return best;
+    }
+
+    detachActiveTrack();
+    restoreModifiedTrackModes(best);
+
+    if (best.mode === 'disabled') {
+      modifiedTrackModes.set(best, 'disabled');
+      isUpdatingTrackMode = true;
+      try {
+        // Switching to 'hidden' loads WebVTT cues and fires cuechange without rendering duplicate native captions
+        best.mode = 'hidden';
+      } catch {
+        modifiedTrackModes.delete(best);
+      } finally {
+        isUpdatingTrackMode = false;
+      }
+    }
+
+    ccActiveTrack = best;
+    ccActiveTrack.addEventListener('cuechange', handleCueChange);
+    return best;
+  }
+
+  const handleTrackListChange = (): void => {
+    if (!ccMonitoring || isUpdatingTrackMode) return;
+    const track = bindBestTextTrack(ccObservedVideo);
+    if (track) {
+      const hasLoadedCues = (track.cues?.length ?? 0) > 0 || (track.activeCues?.length ?? 0) > 0;
+      if (!ccHadAvailableSource || hasLoadedCues) {
+        sendOriginalCcStatus(true, hasLoadedCues, track.label || track.language || 'textTrack');
+      }
+      const text = extractActiveCuesText(track);
+      if (text) {
+        sendOriginalCcText(text, track.language || undefined);
+      }
+      return;
+    }
+
+    const videoRect = ccObservedVideo ? ccObservedVideo.getBoundingClientRect() : null;
+    const domCaption = extractDomCaptionText(document, videoRect);
+    if (domCaption) {
+      sendOriginalCcText(domCaption.text);
+    } else if (ccHadAvailableSource) {
+      sendOriginalCcStatus(false, false, 'textTrack removed');
+    }
+  };
+
+  function detachObservedVideoTracks(): void {
+    detachActiveTrack();
+    restoreModifiedTrackModes();
+    if (ccObservedVideo?.textTracks) {
+      ccObservedVideo.textTracks.removeEventListener('addtrack', handleTrackListChange);
+      ccObservedVideo.textTracks.removeEventListener('removetrack', handleTrackListChange);
+      ccObservedVideo.textTracks.removeEventListener('change', handleTrackListChange);
+    }
+    ccObservedVideo = null;
+  }
+
+  function attachVideoForCc(video: HTMLVideoElement | null): TextTrack | null {
+    if (video === ccObservedVideo && ccObservedVideo !== null) {
+      return ccActiveTrack ?? bindBestTextTrack(video);
+    }
+
+    detachObservedVideoTracks();
+    ccObservedVideo = video;
+
+    if (video?.textTracks) {
+      video.textTracks.addEventListener('addtrack', handleTrackListChange);
+      video.textTracks.addEventListener('removetrack', handleTrackListChange);
+      video.textTracks.addEventListener('change', handleTrackListChange);
+    }
+
+    return bindBestTextTrack(video);
+  }
+
+  function scanDomCaptions(): void {
+    if (!ccMonitoring) return;
+
+    const latestVideo = findBestVideoElement();
+    if (latestVideo && latestVideo !== ccObservedVideo) {
+      const track = attachVideoForCc(latestVideo);
+      if (track) {
+        const hasLoadedCues = (track.cues?.length ?? 0) > 0 || (track.activeCues?.length ?? 0) > 0;
+        sendOriginalCcStatus(true, hasLoadedCues, track.label || track.language || 'textTrack');
+        const cueText = extractActiveCuesText(track);
+        if (cueText) {
+          sendOriginalCcText(cueText, track.language || undefined);
+          return;
+        }
+      }
+    }
+
+    // Prefer active HTML5 TextTrack cues when present; otherwise inspect player caption DOM overlays
+    if (ccActiveTrack) {
+      const cueText = extractActiveCuesText(ccActiveTrack);
+      if (cueText) {
+        sendOriginalCcText(cueText, ccActiveTrack.language || undefined);
+        return;
+      }
+    }
+
+    const videoRect = (latestVideo ?? ccObservedVideo)?.getBoundingClientRect() ?? null;
+    const domCaption = extractDomCaptionText(document, videoRect);
+    if (domCaption) {
+      sendOriginalCcText(domCaption.text);
+    }
+  }
+
+  function scheduleDomScan(): void {
+    if (!ccMonitoring) return;
+    if (ccDomScanTimer !== null) {
+      window.clearTimeout(ccDomScanTimer);
+    }
+    ccDomScanTimer = window.setTimeout(() => {
+      ccDomScanTimer = null;
+      scanDomCaptions();
+    }, DOM_OBSERVER_DEBOUNCE_MS);
+  }
+
+  function startOriginalCcMonitor(sourceLanguage: string): OriginalCcProbeResult {
+    stopOriginalCcMonitor();
+
+    ccMonitoring = true;
+    preferredSourceLanguage = sourceLanguage || 'auto';
+    ccDeduplicator.reset();
+    ccHadAvailableSource = false;
+
+    const video = findBestVideoElement();
+    const track = attachVideoForCc(video);
+    const hasTrack = track !== null;
+    const hasLoadedCues = Boolean(
+      track && ((track.cues?.length ?? 0) > 0 || (track.activeCues?.length ?? 0) > 0),
+    );
+    const trackCueText = track ? extractActiveCuesText(track) : '';
+
+    const videoRect = video ? video.getBoundingClientRect() : null;
+    const domCaption = !trackCueText ? extractDomCaptionText(document, videoRect) : null;
+    const hasDomCaption = domCaption !== null;
+
+    const rawInitialText = trackCueText || domCaption?.text || '';
+    const initialText = rawInitialText ? (ccDeduplicator.accept(rawInitialText) ?? undefined) : undefined;
+    ccHadAvailableSource = hasTrack || hasDomCaption;
+
+    const targetRoot = document.body ?? document.documentElement;
+    if (targetRoot) {
+      ccMutationObserver = new MutationObserver((mutations) => {
+        if (!ccMonitoring) return;
+        const hasRelevantMutation = mutations.some((mutation) => !isOwnOverlayNode(mutation.target));
+        if (hasRelevantMutation) {
+          scheduleDomScan();
+        }
+      });
+      ccMutationObserver.observe(targetRoot, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+    }
+
+    return {
+      hasTrack,
+      hasLoadedCues,
+      hasDomCaption,
+      initialText,
+      trackLanguage: track?.language || undefined,
+      detail: track
+        ? `textTrack:${track.language || track.label || track.kind}`
+        : domCaption?.matchedSelector,
+    };
+  }
+
+  function updateCcSourceLanguage(sourceLanguage: string): void {
+    preferredSourceLanguage = sourceLanguage || 'auto';
+    if (!ccMonitoring) return;
+
+    const video = findBestVideoElement() ?? ccObservedVideo;
+    const track = bindBestTextTrack(video);
+    if (track) {
+      ccDeduplicator.reset();
+      const text = extractActiveCuesText(track);
+      if (text) {
+        sendOriginalCcText(text, track.language || undefined);
+      }
+    }
+  }
+
+  function stopOriginalCcMonitor(): void {
+    ccMonitoring = false;
+    ccHadAvailableSource = false;
+    ccDeduplicator.reset();
+
+    if (ccDomScanTimer !== null) {
+      window.clearTimeout(ccDomScanTimer);
+      ccDomScanTimer = null;
+    }
+    if (ccMutationObserver) {
+      ccMutationObserver.disconnect();
+      ccMutationObserver = null;
+    }
+    detachObservedVideoTracks();
+  }
+
+  // --- Overlay display ---
+
   function showStatus(status: SessionStatus): void {
     isActive = status.active;
     if (!status.active) {
@@ -468,6 +779,7 @@ function initOverlayController(): void {
   function hideAndReset(): void {
     isActive = false;
     hasCaption = false;
+    stopOriginalCcMonitor();
     if (staleTimer !== null) {
       window.clearTimeout(staleTimer);
       staleTimer = null;
@@ -487,6 +799,17 @@ function initOverlayController(): void {
 
     switch (message.type) {
       case 'CONTENT_PING':
+        sendResponse({ ok: true });
+        return false;
+
+      case 'CONTENT_START_CC_MONITOR': {
+        const probe = startOriginalCcMonitor(message.sourceLanguage);
+        sendResponse({ ok: true, probe });
+        return false;
+      }
+
+      case 'CONTENT_UPDATE_SOURCE_LANGUAGE':
+        updateCcSourceLanguage(message.sourceLanguage);
         sendResponse({ ok: true });
         return false;
 

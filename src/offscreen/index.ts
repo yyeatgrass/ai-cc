@@ -2,6 +2,10 @@ import { AudioChunker } from '../lib/audio';
 import { CaptionStateManager } from '../lib/captions';
 import { DEFAULT_SETTINGS } from '../lib/constants';
 import { processTranscriptWithDeepSeek } from '../lib/deepseek';
+import {
+  formatSourceListeningMessage,
+  formatSourceTranscribingMessage,
+} from '../lib/source-controller';
 import type {
   ExtensionSettings,
   RuntimeMessage,
@@ -40,7 +44,10 @@ function emitStatus(status: SessionStatus): void {
   });
 }
 
-function emitCaption(tabId: number, caption: NonNullable<ReturnType<CaptionStateManager['getLatest']>>): void {
+function emitCaption(
+  tabId: number,
+  caption: NonNullable<ReturnType<CaptionStateManager['getLatest']>>,
+): void {
   const msg: RuntimeMessage = { type: 'CAPTION_UPDATE', tabId, caption };
   chrome.runtime.sendMessage(msg).catch(() => {
     // Ignore transient messaging errors
@@ -64,6 +71,7 @@ function ensureWorker(): Worker {
       active: isCapturing,
       tabId: activeTabId,
       phase: 'error',
+      source: 'speech',
       message: 'Whisper worker error',
       error: event.message || 'Unexpected Whisper worker error',
     });
@@ -96,7 +104,8 @@ async function handleWorkerMessage(msg: WhisperWorkerResponse): Promise<void> {
       active: true,
       tabId: activeTabId,
       phase: 'loading_model',
-      message: `Loading ${msg.modelId.replace('Xenova/', '')} (${msg.progress}%)`,
+      source: 'speech',
+      message: `Loading ${msg.modelId.replace('Xenova/', '')} (${msg.progress}%) — Speech / Whisper`,
       modelProgress: msg.progress,
       modelFile: msg.file,
     });
@@ -109,7 +118,8 @@ async function handleWorkerMessage(msg: WhisperWorkerResponse): Promise<void> {
       active: true,
       tabId: activeTabId,
       phase: 'listening',
-      message: 'Listening to tab audio…',
+      source: 'speech',
+      message: formatSourceListeningMessage('speech'),
       modelProgress: 100,
     });
     pumpTranscriptionQueue();
@@ -122,6 +132,7 @@ async function handleWorkerMessage(msg: WhisperWorkerResponse): Promise<void> {
       active: true,
       tabId: activeTabId,
       phase: 'error',
+      source: 'speech',
       message: 'Whisper inference error',
       error: msg.error,
     });
@@ -141,7 +152,9 @@ async function handleWorkerMessage(msg: WhisperWorkerResponse): Promise<void> {
         rawTranscript: acceptedRaw,
         apiKey: currentSettings.deepseekApiKey,
         mode: modeAtCall,
+        sourceLanguage: currentSettings.sourceLanguage,
         targetLanguage: currentSettings.targetLanguage,
+        inputSource: 'speech',
         recentContext: captionState.getRecentContext(),
       });
 
@@ -150,14 +163,24 @@ async function handleWorkerMessage(msg: WhisperWorkerResponse): Promise<void> {
         return;
       }
 
-      const caption = captionState.commit(acceptedRaw, modeAtCall, processed);
+      const caption = captionState.commit(
+        acceptedRaw,
+        modeAtCall,
+        processed,
+        Date.now(),
+        'speech',
+      );
       emitCaption(tabId, caption);
 
       emitStatus({
         active: true,
         tabId,
         phase: pendingChunks.length > 0 ? 'transcribing' : 'listening',
-        message: 'Listening to tab audio…',
+        source: 'speech',
+        message:
+          pendingChunks.length > 0
+            ? formatSourceTranscribingMessage()
+            : formatSourceListeningMessage('speech'),
         warning: caption.isFallback ? caption.note : undefined,
       });
     } else if (isCapturing && activeTabId !== null) {
@@ -165,7 +188,8 @@ async function handleWorkerMessage(msg: WhisperWorkerResponse): Promise<void> {
         active: true,
         tabId: activeTabId,
         phase: 'listening',
-        message: 'Listening to tab audio…',
+        source: 'speech',
+        message: formatSourceListeningMessage('speech'),
       });
     }
 
@@ -198,7 +222,8 @@ function pumpTranscriptionQueue(): void {
       active: true,
       tabId: activeTabId,
       phase: 'transcribing',
-      message: 'Transcribing speech…',
+      source: 'speech',
+      message: formatSourceTranscribingMessage(),
     });
   }
 
@@ -209,6 +234,7 @@ function pumpTranscriptionQueue(): void {
       id,
       audio: nextAudio,
       modelId: currentSettings.whisperModel,
+      sourceLanguage: currentSettings.sourceLanguage,
     },
     [nextAudio.buffer],
   );
@@ -331,7 +357,8 @@ async function startCapture(
     active: true,
     tabId,
     phase: 'starting',
-    message: 'Starting tab audio capture…',
+    source: 'speech',
+    message: 'Starting Speech / Whisper capture…',
   });
 
   try {
@@ -363,9 +390,10 @@ async function startCapture(
       active: true,
       tabId,
       phase: modelReady ? 'listening' : 'loading_model',
+      source: 'speech',
       message: modelReady
-        ? 'Listening to tab audio…'
-        : `Loading ${settings.whisperModel.replace('Xenova/', '')}…`,
+        ? formatSourceListeningMessage('speech')
+        : `Loading ${settings.whisperModel.replace('Xenova/', '')} — Speech / Whisper…`,
       modelProgress: modelReady ? 100 : 0,
     });
 
@@ -378,6 +406,7 @@ async function startCapture(
       active: false,
       tabId: null,
       phase: 'error',
+      source: 'speech',
       message: 'Audio capture failed',
       error: errorMessage,
     });
@@ -416,7 +445,7 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, _sender, sendResp
   }
 
   if (message.type === 'OFFSCREEN_STOP') {
-    void stopCapture(true).then(() => {
+    void stopCapture(false).then(() => {
       sendResponse({ ok: true });
     });
     return true;

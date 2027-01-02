@@ -8,11 +8,19 @@ import {
 } from '../src/lib/deepseek';
 
 describe('DeepSeek prompt builders & response parser', () => {
-  it('builds mode-specific system prompts', () => {
+  it('builds mode-specific system prompts and includes sourceLanguage when specified', () => {
     expect(buildDeepSeekSystemPrompt('bilingual', 'zh-CN')).toContain('Simplified Chinese');
     expect(buildDeepSeekSystemPrompt('bilingual', 'zh-CN')).toContain('"translated"');
     expect(buildDeepSeekSystemPrompt('translated_only', 'ja')).toContain('Japanese');
     expect(buildDeepSeekSystemPrompt('cleanup_only', 'zh-CN')).toContain('"cleaned"');
+
+    const withSource = buildDeepSeekSystemPrompt('bilingual', 'zh-CN', 'ja', 'original_cc');
+    expect(withSource).toContain('Japanese (ja)');
+    expect(withSource).toContain('from Japanese');
+    expect(withSource).toContain('closed-caption snippet');
+
+    const autoSource = buildDeepSeekSystemPrompt('bilingual', 'zh-CN', 'auto', 'speech');
+    expect(autoSource).not.toContain('Auto-detect');
   });
 
   it('includes up to 2 lines of rolling context in user prompt', () => {
@@ -128,6 +136,53 @@ describe('processTranscriptWithDeepSeek', () => {
       translated: '欢迎观看演示！',
       isFallback: false,
     });
+  });
+
+  it('includes sourceLanguage in DeepSeek request and uses Original CC fallback label', async () => {
+    const fetchSpy = vi.fn(async () => {
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  cleaned: 'こんにちは、みなさん。',
+                  translated: '大家好。',
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+
+    const res = await processTranscriptWithDeepSeek({
+      rawTranscript: 'こんにちは、みなさん。',
+      apiKey: 'sk-test-key',
+      mode: 'bilingual',
+      sourceLanguage: 'ja',
+      targetLanguage: 'zh-CN',
+      inputSource: 'original_cc',
+      fetchImpl: fetchSpy as unknown as typeof fetch,
+    });
+
+    const [, init] = fetchSpy.mock.calls[0] as unknown as [string, RequestInit];
+    const body = JSON.parse(init.body as string);
+    expect(body.messages[0].content).toContain('Japanese (ja)');
+    expect(res.translated).toBe('大家好。');
+
+    const noKey = await processTranscriptWithDeepSeek({
+      rawTranscript: 'Original subtitle line',
+      apiKey: '',
+      mode: 'bilingual',
+      sourceLanguage: 'en',
+      targetLanguage: 'zh-CN',
+      inputSource: 'original_cc',
+      fetchImpl: fetchSpy as unknown as typeof fetch,
+    });
+    expect(noKey.isFallback).toBe(true);
+    expect(noKey.note).toBe('Original CC (no DeepSeek API key)');
   });
 
   it('gracefully falls back on HTTP errors with status details', async () => {

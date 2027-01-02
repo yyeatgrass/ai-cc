@@ -13,7 +13,7 @@
           <div class="brand-badge">CC</div>
           <div>
             <h1 class="brand-title">AI CC</h1>
-            <p class="brand-subtitle">Whisper STT + DeepSeek Translation</p>
+            <p class="brand-subtitle">Original CC First + Whisper Fallback</p>
           </div>
         </div>
         <span id="stateBadge" class="badge badge-idle">Idle</span>
@@ -28,7 +28,8 @@
       <section id="statusCard" class="status-card" aria-live="polite">
         <div class="status-row">
           <span id="statusDot" class="status-dot dot-idle"></span>
-          <span id="statusMessage" class="status-message">Ready to capture active tab audio</span>
+          <span id="statusMessage" class="status-message">Ready (Original CC first, Whisper fallback)</span>
+          <span id="sourceChip" class="source-chip hidden"></span>
         </div>
         <div id="progressWrap" class="progress-wrap hidden">
           <div class="progress-track">
@@ -56,16 +57,24 @@
             <button id="toggleKeyVisibility" type="button" class="icon-btn" title="Show or hide key">
               Show
             </button>
+            <button id="saveKeyBtn" type="button" class="icon-btn icon-btn-accent" title="Save API key">
+              Save
+            </button>
           </div>
           <p class="field-hint">
-            Stored locally in Chrome storage. Without a key, raw Whisper captions are shown.
+            Auto-saved locally on this device. Without a key, original/raw captions are shown.
           </p>
+        </div>
+
+        <div class="field">
+          <label for="modeSelect">Caption Mode</label>
+          <select id="modeSelect"></select>
         </div>
 
         <div class="field-grid">
           <div class="field">
-            <label for="modeSelect">Caption Mode</label>
-            <select id="modeSelect"></select>
+            <label for="sourceLanguageSelect">Source Language</label>
+            <select id="sourceLanguageSelect"></select>
           </div>
 
           <div class="field">
@@ -75,7 +84,7 @@
         </div>
 
         <div class="field">
-          <label for="modelSelect">Whisper Model (Local WASM)</label>
+          <label for="modelSelect">Whisper Model (Speech Fallback)</label>
           <select id="modelSelect"></select>
           <p id="modelHint" class="field-hint"></p>
         </div>

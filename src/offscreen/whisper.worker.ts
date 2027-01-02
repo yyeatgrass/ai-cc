@@ -3,6 +3,7 @@ import {
   pipeline,
   type AutomaticSpeechRecognitionPipeline,
 } from '@huggingface/transformers';
+import { getWhisperLanguage } from '../lib/constants';
 import type {
   WhisperModelId,
   WhisperWorkerRequest,
@@ -135,11 +136,16 @@ self.addEventListener('message', async (event: MessageEvent<WhisperWorkerRequest
     try {
       const asr = await ensureModel(msg.modelId);
       const isEnglishOnly = msg.modelId.endsWith('.en');
+      const whisperLang = isEnglishOnly ? undefined : getWhisperLanguage(msg.sourceLanguage);
       const result = await asr(
         msg.audio,
         isEnglishOnly
           ? { return_timestamps: false }
-          : { task: 'transcribe', return_timestamps: false },
+          : {
+              task: 'transcribe',
+              return_timestamps: false,
+              ...(whisperLang ? { language: whisperLang } : {}),
+            },
       );
 
       const text = Array.isArray(result)

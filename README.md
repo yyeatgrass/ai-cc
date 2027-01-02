@@ -4,6 +4,12 @@
 
 ## Features
 
+- **Smart Caption Source Detection (Original CC first, Speech fallback)**:
+  - Automatically inspects HTML5 `video.textTracks` (`subtitles` / `captions` + `cuechange`) and common web player DOM caption overlays (YouTube `.ytp-caption-segment` / `.caption-window`, Bilibili, Video.js, Plyr, and video-adjacent `[class*="caption"]` / `[class*="subtitle"]` containers, ignoring the AI CC Shadow DOM overlay).
+  - When original captions are present, deduplicates and translates them via DeepSeek **without** loading Whisper or capturing tab audio.
+  - When no original captions are present, seamlessly falls back to tab audio capture + local Whisper STT (and dynamically upgrades to Original CC if captions appear later).
+  - Displays the active source clearly in the popup (`Listening (Original CC)` vs `Listening (Speech / Whisper)`).
+- **Source Language & Target Language controls**: Set **Source Language** (`Auto-detect` by default, or English, Chinese, Japanese, Korean, Spanish, French, German, Portuguese, Russian) to prefer matching `video.textTracks`, guide Whisper speech recognition, and inform DeepSeek translation.
 - **Real-time tab audio capture without muting playback**: Uses `chrome.tabCapture.getMediaStreamId` + an MV3 `offscreen` document whose `MediaStreamAudioSourceNode` stays routed to `audioContext.destination` while tapping PCM frames through an `AudioWorkletProcessor`.
 - **Smart PCM chunking & RMS silence detection (VAD)**: Downsamples captured audio to 16 kHz mono, skips silent segments, and emits short 3.5-second speech windows (with early flush on trailing pauses).
 - **100% MV3-compliant local Whisper STT**: Runs `@huggingface/transformers` inside a dedicated Web Worker with local bundled `onnxruntime-web` WASM/JS glue files (`assets/ort/`) and `wasm-unsafe-eval` CSP—no remote code execution.
@@ -56,8 +62,8 @@ The production build outputs a self-contained, ready-to-load Chrome extension in
 
 1. Open any webpage with a playing video (e.g., YouTube, Bilibili, Coursera, Twitch, HTML5 videos).
 2. Click the **AI CC** toolbar icon.
-3. (Optional) Paste your **DeepSeek API Key** (`sk-...`). It is saved locally in `chrome.storage.local`.
-4. Choose your **Caption Mode** (`Bilingual`, `Translated only`, or `Cleanup only`), **Target Language** (default `Simplified Chinese`), **Whisper Model** (default `Xenova/whisper-tiny`), and **Font Size**.
+3. (Optional) Paste your **DeepSeek API Key** (`sk-...`). It is auto-saved immediately in `chrome.storage.local` (with an explicit **Save** button and **Show/Hide** toggle) and pre-populated when reopening the popup.
+4. Choose your **Caption Mode** (`Bilingual`, `Translated only`, or `Cleanup only`), **Source Language** (default `Auto-detect`), **Target Language** (default `Simplified Chinese`), **Whisper Model** (used in Speech fallback), and **Font Size**.
 5. Click **Start Captions on This Tab**.
    - On first run, the chosen Whisper ONNX model weights are downloaded from Hugging Face Hub and cached in the browser's Cache API (live progress is shown in the popup and overlay).
    - Drag the caption pill anywhere on screen; double-click it (or hover and click **Reset pos**) to snap back to the video's bottom edge.

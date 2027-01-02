@@ -1,11 +1,18 @@
-import type { CaptionMode } from '../types/protocol';
-import { DEEPSEEK_API_URL, DEEPSEEK_MODEL, getLanguagePromptName } from './constants';
+import type { CaptionMode, CaptionSource } from '../types/protocol';
+import {
+  DEEPSEEK_API_URL,
+  DEEPSEEK_MODEL,
+  getLanguagePromptName,
+  getSourceLanguagePromptName,
+} from './constants';
 
 export interface DeepSeekProcessInput {
   rawTranscript: string;
   apiKey: string;
   mode: CaptionMode;
   targetLanguage: string;
+  sourceLanguage?: string;
+  inputSource?: CaptionSource;
   recentContext?: string[];
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
@@ -30,34 +37,65 @@ interface DeepSeekChatCompletionResponse {
   };
 }
 
-export function buildDeepSeekSystemPrompt(mode: CaptionMode, targetLanguage: string): string {
-  const languageName = getLanguagePromptName(targetLanguage);
+export function buildDeepSeekSystemPrompt(
+  mode: CaptionMode,
+  targetLanguage: string,
+  sourceLanguage?: string,
+  inputSource: CaptionSource = 'speech',
+): string {
+  const targetName = getLanguagePromptName(targetLanguage);
+  const sourceName = getSourceLanguagePromptName(sourceLanguage);
+  const sourceCode = sourceLanguage?.trim();
+  const sourceHint =
+    sourceName && sourceCode
+      ? `The source language is ${sourceName} (${sourceCode}).`
+      : undefined;
+
+  const snippetDescription =
+    inputSource === 'original_cc'
+      ? 'closed-caption snippet'
+      : 'raw speech-to-text snippet';
 
   if (mode === 'cleanup_only') {
     return [
       'You are a real-time closed-caption editor.',
-      'Clean up the raw speech-to-text snippet by fixing punctuation, casing, and obvious ASR typos while preserving the original meaning and original language.',
+      sourceHint,
+      inputSource === 'original_cc'
+        ? `Clean up the ${snippetDescription} by normalizing punctuation, casing, and line breaks while preserving the original meaning and original language.`
+        : `Clean up the ${snippetDescription} by fixing punctuation, casing, and obvious ASR typos while preserving the original meaning and original language.`,
       'Do not translate or add commentary. Do not repeat prior context.',
       'Respond strictly as a JSON object with a single key: {"cleaned": "..."}.',
-    ].join(' ');
+    ]
+      .filter(Boolean)
+      .join(' ');
   }
 
   if (mode === 'translated_only') {
     return [
       'You are a real-time video subtitle translator.',
-      `Clean up any ASR errors in the raw speech-to-text snippet mentally and translate it naturally and concisely into ${languageName} (${targetLanguage}).`,
+      sourceHint,
+      inputSource === 'original_cc'
+        ? `Translate the ${snippetDescription}${sourceName ? ` from ${sourceName}` : ''} naturally and concisely into ${targetName} (${targetLanguage}).`
+        : `Clean up any ASR errors in the ${snippetDescription} mentally and translate it${sourceName ? ` from ${sourceName}` : ''} naturally and concisely into ${targetName} (${targetLanguage}).`,
       'Do not include explanations or repeat prior context.',
       'Respond strictly as a JSON object with a single key: {"translated": "..."}.',
-    ].join(' ');
+    ]
+      .filter(Boolean)
+      .join(' ');
   }
 
   return [
     'You are a real-time bilingual closed-caption editor and translator.',
-    '1) Clean up the raw speech-to-text snippet by fixing punctuation, casing, and obvious ASR errors in its original language.',
-    `2) Translate the cleaned snippet naturally and concisely into ${languageName} (${targetLanguage}).`,
+    sourceHint,
+    inputSource === 'original_cc'
+      ? `1) Clean up the ${snippetDescription} by normalizing punctuation and casing in its original language.`
+      : `1) Clean up the ${snippetDescription} by fixing punctuation, casing, and obvious ASR errors in its original language.`,
+    `2) Translate the cleaned snippet${sourceName ? ` from ${sourceName}` : ''} naturally and concisely into ${targetName} (${targetLanguage}).`,
     'Do not repeat prior context and do not add commentary.',
     'Respond strictly as a JSON object with exactly two keys: {"cleaned": "...", "translated": "..."}.',
-  ].join(' ');
+  ]
+    .filter(Boolean)
+    .join(' ');
 }
 
 export function buildDeepSeekUserPrompt(rawTranscript: string, recentContext?: string[]): string {
@@ -180,8 +218,8 @@ function readStringField(obj: Record<string, unknown>, keys: string[]): string {
 }
 
 /**
- * Calls DeepSeek Chat Completions to clean up and/or translate a Whisper transcript.
- * Always degrades gracefully to the raw Whisper transcript with a subtle status note
+ * Calls DeepSeek Chat Completions to clean up and/or translate a caption or Whisper transcript.
+ * Always degrades gracefully to the original text with a subtle status note
  * when the API key is missing or when any network/API error occurs.
  */
 export async function processTranscriptWithDeepSeek(
@@ -192,13 +230,16 @@ export async function processTranscriptWithDeepSeek(
     return { cleanedOriginal: '', translated: '', isFallback: false };
   }
 
+  const inputSource = input.inputSource ?? 'speech';
+  const fallbackLabel = inputSource === 'original_cc' ? 'Original CC' : 'Raw transcript';
+
   const apiKey = input.apiKey.trim();
   if (!apiKey) {
     return {
       cleanedOriginal: raw,
       translated: '',
       isFallback: true,
-      note: 'Raw transcript (no DeepSeek API key)',
+      note: `${fallbackLabel} (no DeepSeek API key)`,
     };
   }
 
@@ -222,7 +263,12 @@ export async function processTranscriptWithDeepSeek(
         messages: [
           {
             role: 'system',
-            content: buildDeepSeekSystemPrompt(input.mode, input.targetLanguage),
+            content: buildDeepSeekSystemPrompt(
+              input.mode,
+              input.targetLanguage,
+              input.sourceLanguage,
+              inputSource,
+            ),
           },
           {
             role: 'user',
@@ -247,7 +293,7 @@ export async function processTranscriptWithDeepSeek(
         cleanedOriginal: raw,
         translated: '',
         isFallback: true,
-        note: `Raw transcript (DeepSeek ${detail})`,
+        note: `${fallbackLabel} (DeepSeek ${detail})`,
       };
     }
 
@@ -258,7 +304,7 @@ export async function processTranscriptWithDeepSeek(
         cleanedOriginal: raw,
         translated: '',
         isFallback: true,
-        note: 'Raw transcript (empty DeepSeek response)',
+        note: `${fallbackLabel} (empty DeepSeek response)`,
       };
     }
 
@@ -279,7 +325,7 @@ export async function processTranscriptWithDeepSeek(
       cleanedOriginal: raw,
       translated: '',
       isFallback: true,
-      note: `Raw transcript (DeepSeek ${reason})`,
+      note: `${fallbackLabel} (DeepSeek ${reason})`,
     };
   } finally {
     clearTimeout(timer);

@@ -187,6 +187,29 @@ body {
   font-size: 12px;
   font-weight: 500;
   color: var(--text);
+  flex: 1;
+  min-width: 0;
+}
+
+.source-chip {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.source-chip-cc {
+  background: rgba(16, 185, 129, 0.16);
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  color: #6ee7b7;
+}
+
+.source-chip-speech {
+  background: rgba(56, 189, 248, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #7dd3fc;
 }
 
 .progress-wrap {
@@ -311,6 +334,17 @@ input[type="range"] {
 
 .icon-btn:hover {
   background: rgba(51, 65, 85, 0.9);
+  color: #ffffff;
+}
+
+.icon-btn-accent {
+  background: rgba(59, 130, 246, 0.2);
+  border-color: rgba(59, 130, 246, 0.5);
+  color: #93c5fd;
+}
+
+.icon-btn-accent:hover {
+  background: rgba(59, 130, 246, 0.35);
   color: #ffffff;
 }
 
