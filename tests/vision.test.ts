@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { formatCaptionPayload } from '../src/lib/captions';
 import {
+  DEFAULT_SETTINGS,
   STATUS_VISION_MISSING_KEY,
   VISION_PROVIDERS,
   getVisionProviderPreset,
@@ -11,6 +13,7 @@ import {
   hasUsableVisionConfig,
   isLocalVisionEndpoint,
   parseVisionResponseContent,
+  resolveVisionDisplayMode,
 } from '../src/lib/vision';
 
 describe('Vision API provider presets & config checks', () => {
@@ -54,6 +57,27 @@ describe('Vision API provider presets & config checks', () => {
       visionModel: 'qwen2.5vl:7b',
     });
     expect(localOllama.ok).toBe(true);
+  });
+
+  it('defaults to translated_only and omits redundant burned-in source line in Vision display mode', () => {
+    expect(DEFAULT_SETTINGS.captionMode).toBe('translated_only');
+    expect(resolveVisionDisplayMode('bilingual')).toBe('translated_only');
+    expect(resolveVisionDisplayMode('translated_only')).toBe('translated_only');
+    expect(resolveVisionDisplayMode('cleanup_only')).toBe('cleanup_only');
+
+    const payload = formatCaptionPayload({
+      id: 1,
+      timestamp: 1000,
+      mode: resolveVisionDisplayMode('bilingual'),
+      rawText: '自分に合った早さで練習してみてください',
+      processed: {
+        cleanedOriginal: '自分に合った早さで練習してみてください',
+        translated: '请按照适合自己的速度来练习',
+        isFallback: false,
+      },
+    });
+    expect(payload.primaryText).toBe('请按照适合自己的速度来练习');
+    expect(payload.secondaryText).toBeUndefined();
   });
 });
 

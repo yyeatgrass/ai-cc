@@ -71,7 +71,7 @@ The production build outputs a lean, self-contained Chrome extension in `dist/`:
 3. Choose **Caption Source** (`Auto` by default).
 4. Under **Vision API**, pick your provider preset (e.g. **Google Gemini**, **OpenAI**, **OpenRouter**, **Qwen / DashScope**, **SiliconFlow**, or **Custom**) and paste your **Vision API Key**. All settings and keys are auto-saved locally in `chrome.storage.local`.
 5. (Optional) Add a **DeepSeek API Key** if you want Native CC to use `deepseek-chat`.
-6. Choose **Caption Mode** (`Bilingual`, `Translated only`, or `Cleanup only`), **Source Language** (`Auto-detect` or a specific language like `Japanese`), **Target Language**, and **Font Size**.
+6. Choose **Caption Mode** (`Translated only` by default — Video Vision always omits the redundant burned-in source-language second line unless set to `Cleanup only`), **Source Language** (`Auto-detect` or a specific language like `Japanese`), **Target Language**, and **Font Size**.
 7. Click **Start Captions on This Tab**.
    - Click **Adjust Capture Region** in the popup (or hover the caption box and click **Capture region**) to drag/resize the dashed cyan capture box over your video's subtitle area; click **Done** for an immediate frame capture even when paused.
    - Drag the caption overlay anywhere on screen; double-click it (or click **Reset pos**) to snap back to the video bottom.

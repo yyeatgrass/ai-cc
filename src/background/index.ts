@@ -18,7 +18,11 @@ import {
   saveCaptureRegion,
 } from '../lib/storage';
 import { VisionCaptionDeduplicator } from '../lib/video-frame';
-import { extractAndTranslateVideoFrame, hasUsableVisionConfig } from '../lib/vision';
+import {
+  extractAndTranslateVideoFrame,
+  hasUsableVisionConfig,
+  resolveVisionDisplayMode,
+} from '../lib/vision';
 import type {
   CaptionInputSource,
   ExtensionSettings,
@@ -311,7 +315,7 @@ async function handleVisionFrameRequest(
 
     const caption = captionState.commit(
       acceptedOriginal,
-      modeAtCall,
+      resolveVisionDisplayMode(modeAtCall),
       {
         cleanedOriginal: acceptedOriginal,
         translated: result.translated,

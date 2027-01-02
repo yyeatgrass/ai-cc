@@ -94,7 +94,7 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   captionSource: 'auto',
   sourceLanguage: 'auto',
   targetLanguage: 'zh-CN',
-  captionMode: 'bilingual',
+  captionMode: 'translated_only',
   fontSize: 20,
 };
 
@@ -129,8 +129,8 @@ export const TARGET_LANGUAGES: readonly LanguageOption[] = [
 ];
 
 export const CAPTION_MODES: readonly { value: CaptionMode; label: string }[] = [
-  { value: 'bilingual', label: 'Bilingual (Cleaned + Translated)' },
   { value: 'translated_only', label: 'Translated only' },
+  { value: 'bilingual', label: 'Bilingual (Original + Translated)' },
   { value: 'cleanup_only', label: 'Cleanup only (Original language)' },
 ];
 

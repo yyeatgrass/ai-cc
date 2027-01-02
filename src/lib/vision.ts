@@ -53,6 +53,15 @@ export function isLocalVisionEndpoint(endpoint: string): boolean {
   return LOCAL_ENDPOINT_RE.test(endpoint.trim());
 }
 
+/**
+ * For burned-in video subtitles (Video Vision), the source-language text is already
+ * visible in the video frame itself, so omit the redundant source-language second line
+ * unless the user explicitly selected `cleanup_only`.
+ */
+export function resolveVisionDisplayMode(mode: CaptionMode): CaptionMode {
+  return mode === 'cleanup_only' ? 'cleanup_only' : 'translated_only';
+}
+
 export function hasUsableVisionConfig(
   settings: Pick<ExtensionSettings, 'visionApiKey' | 'visionEndpoint' | 'visionModel'>,
 ): { ok: boolean; reason?: string; isMissingKey?: boolean } {
