@@ -1,21 +1,37 @@
-import type { CaptionMode, ExtensionSettings } from '../types/protocol';
+import type {
+  CaptionMode,
+  CaptionSource,
+  ExtensionSettings,
+  OcrRegion,
+} from '../types/protocol';
 
 export const DEEPSEEK_API_URL = 'https://api.deepseek.com/chat/completions';
 export const DEEPSEEK_MODEL = 'deepseek-chat';
 
+export const TESSDATA_LANG_PATH = 'https://tessdata.projectnaptha.com/4.0.0_fast';
+
 export const STORAGE_KEY = 'aiCcSettings';
 export const API_KEY_STORAGE_KEY = 'aiCcDeepSeekApiKey';
+export const OCR_REGION_STORAGE_KEY = 'aiCcOcrRegion';
 
 export const STATUS_READY = 'Ready';
-export const STATUS_CHECKING = 'Checking for native captions…';
+export const STATUS_CHECKING = 'Checking for captions…';
 export const STATUS_LISTENING = 'Listening (Native CC)';
 export const STATUS_WAITING = 'Waiting for native captions… (enable CC on the video)';
+
+export const DEFAULT_OCR_REGION: OcrRegion = {
+  x: 0.08,
+  y: 0.72,
+  width: 0.84,
+  height: 0.22,
+};
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   deepseekApiKey: '',
   sourceLanguage: 'auto',
   targetLanguage: 'zh-CN',
   captionMode: 'bilingual',
+  captionSource: 'auto',
   fontSize: 20,
 };
 
@@ -53,6 +69,12 @@ export const CAPTION_MODES: readonly { value: CaptionMode; label: string }[] = [
   { value: 'bilingual', label: 'Bilingual (Cleaned + Translated)' },
   { value: 'translated_only', label: 'Translated only' },
   { value: 'cleanup_only', label: 'Cleanup only (Original language)' },
+];
+
+export const CAPTION_SOURCES: readonly { value: CaptionSource; label: string }[] = [
+  { value: 'auto', label: 'Auto (Native CC + Video OCR)' },
+  { value: 'native_cc', label: 'Native CC only' },
+  { value: 'video_ocr', label: 'Video OCR (Burned-in Text)' },
 ];
 
 export function getLanguagePromptName(code: string): string {

@@ -32,7 +32,7 @@ body {
   padding: 14px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 11px;
 }
 
 .header {
@@ -113,6 +113,12 @@ body {
   color: #fca5a5;
 }
 
+.action-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
 .primary-btn {
   width: 100%;
   padding: 10px 14px;
@@ -147,6 +153,41 @@ body {
   cursor: not-allowed;
 }
 
+.secondary-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.secondary-btn {
+  flex: 1;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: #e2e8f0;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.secondary-btn:hover:not(:disabled) {
+  background: var(--surface-elevated);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #ffffff;
+}
+
+.secondary-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.secondary-btn-compact {
+  flex: 0 0 auto;
+  padding: 7px 12px;
+  color: var(--text-muted);
+}
+
 .status-card {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -154,7 +195,7 @@ body {
   padding: 10px 12px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
 }
 
 .status-row {
@@ -202,6 +243,22 @@ body {
   min-width: 0;
 }
 
+.progress-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.18);
+  overflow: hidden;
+}
+
+.progress-bar {
+  height: 100%;
+  width: 10%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #3b82f6, #38bdf8);
+  transition: width 0.2s ease;
+}
+
 .status-detail {
   margin: 0;
   font-size: 11px;
@@ -216,7 +273,7 @@ body {
 .settings-form {
   display: flex;
   flex-direction: column;
-  gap: 11px;
+  gap: 10px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 10px;

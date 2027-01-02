@@ -13,7 +13,7 @@
           <div class="brand-badge">CC</div>
           <div>
             <h1 class="brand-title">AI CC</h1>
-            <p class="brand-subtitle">Native Caption Translation with DeepSeek</p>
+            <p class="brand-subtitle">Native Captions &amp; Local Video OCR</p>
           </div>
         </div>
         <span id="stateBadge" class="badge badge-idle">Idle</span>
@@ -23,12 +23,34 @@
         <button id="toggleBtn" type="button" class="primary-btn">
           Start Captions on This Tab
         </button>
+        <div class="secondary-actions">
+          <button
+            id="adjustRegionBtn"
+            type="button"
+            class="secondary-btn"
+            disabled
+            title="Start captions on this tab to position the Video OCR capture area"
+          >
+            Adjust OCR Region
+          </button>
+          <button
+            id="resetRegionBtn"
+            type="button"
+            class="secondary-btn secondary-btn-compact"
+            title="Reset Video OCR region to default bottom band"
+          >
+            Reset
+          </button>
+        </div>
       </section>
 
       <section id="statusCard" class="status-card" aria-live="polite">
         <div class="status-row">
           <span id="statusDot" class="status-dot dot-idle"></span>
-          <span id="statusMessage" class="status-message">Ready — Translates native video captions</span>
+          <span id="statusMessage" class="status-message">Ready — Native CC or Local Video OCR</span>
+        </div>
+        <div id="ocrProgressWrap" class="progress-track hidden">
+          <div id="ocrProgressBar" class="progress-bar"></div>
         </div>
         <p id="statusDetail" class="status-detail hidden"></p>
       </section>
@@ -55,8 +77,13 @@
             </button>
           </div>
           <p class="field-hint">
-            Auto-saved locally on this device. Without a key, native captions are shown as-is.
+            Auto-saved locally on this device. Without a key, extracted captions are shown as-is.
           </p>
+        </div>
+
+        <div class="field">
+          <label for="captionSourceSelect">Caption Source</label>
+          <select id="captionSourceSelect"></select>
         </div>
 
         <div class="field">
@@ -67,6 +94,9 @@
         <div class="field">
           <label for="sourceLanguageSelect">Source Language</label>
           <select id="sourceLanguageSelect"></select>
+          <p id="sourceLanguageHint" class="field-hint hidden">
+            For burned-in video subtitles (OCR), pick the video’s language (e.g. Japanese) for best accuracy.
+          </p>
         </div>
 
         <div class="field">

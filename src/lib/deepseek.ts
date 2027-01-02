@@ -1,4 +1,4 @@
-import type { CaptionMode } from '../types/protocol';
+import type { CaptionInputSource, CaptionMode } from '../types/protocol';
 import {
   DEEPSEEK_API_URL,
   DEEPSEEK_MODEL,
@@ -12,6 +12,7 @@ export interface DeepSeekProcessInput {
   mode: CaptionMode;
   targetLanguage: string;
   sourceLanguage?: string;
+  inputSource?: CaptionInputSource;
   recentContext?: string[];
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
@@ -40,6 +41,7 @@ export function buildDeepSeekSystemPrompt(
   mode: CaptionMode,
   targetLanguage: string,
   sourceLanguage?: string,
+  inputSource: CaptionInputSource = 'native_cc',
 ): string {
   const targetName = getLanguagePromptName(targetLanguage);
   const sourceName = getSourceLanguagePromptName(sourceLanguage);
@@ -48,11 +50,16 @@ export function buildDeepSeekSystemPrompt(
     sourceName && sourceCode
       ? `The source language is ${sourceName} (${sourceCode}).`
       : undefined;
+  const ocrHint =
+    inputSource === 'video_ocr'
+      ? 'This text was extracted via local OCR from burned-in video subtitles and may contain minor OCR character misreads or spacing glitches; gently correct obvious OCR typos based on context without inventing unrelated content.'
+      : undefined;
 
   if (mode === 'cleanup_only') {
     return [
       'You are a real-time closed-caption editor.',
       sourceHint,
+      ocrHint,
       'Clean up the closed-caption snippet by normalizing punctuation, casing, and line breaks while preserving the original meaning and original language.',
       'Do not translate or add commentary. Do not repeat prior context.',
       'Respond strictly as a JSON object with a single key: {"cleaned": "..."}.',
@@ -65,6 +72,7 @@ export function buildDeepSeekSystemPrompt(
     return [
       'You are a real-time video subtitle translator.',
       sourceHint,
+      ocrHint,
       `Translate the closed-caption snippet${sourceName ? ` from ${sourceName}` : ''} naturally and concisely into ${targetName} (${targetLanguage}).`,
       'Do not include explanations or repeat prior context.',
       'Respond strictly as a JSON object with a single key: {"translated": "..."}.',
@@ -76,6 +84,7 @@ export function buildDeepSeekSystemPrompt(
   return [
     'You are a real-time bilingual closed-caption editor and translator.',
     sourceHint,
+    ocrHint,
     '1) Clean up the closed-caption snippet by normalizing punctuation and casing in its original language.',
     `2) Translate the cleaned snippet${sourceName ? ` from ${sourceName}` : ''} naturally and concisely into ${targetName} (${targetLanguage}).`,
     'Do not repeat prior context and do not add commentary.',
@@ -205,8 +214,8 @@ function readStringField(obj: Record<string, unknown>, keys: string[]): string {
 }
 
 /**
- * Calls DeepSeek Chat Completions to clean up and/or translate a native caption.
- * Always degrades gracefully to the original caption text with a subtle status note
+ * Calls DeepSeek Chat Completions to clean up and/or translate a caption (native CC or local OCR).
+ * Always degrades gracefully to the extracted caption text with a subtle status note
  * when the API key is missing or when any network/API error occurs.
  */
 export async function processCaptionWithDeepSeek(
@@ -217,13 +226,16 @@ export async function processCaptionWithDeepSeek(
     return { cleanedOriginal: '', translated: '', isFallback: false };
   }
 
+  const inputSource: CaptionInputSource = input.inputSource ?? 'native_cc';
+  const sourceLabel = inputSource === 'video_ocr' ? 'Video OCR' : 'Native CC';
+
   const apiKey = input.apiKey.trim();
   if (!apiKey) {
     return {
       cleanedOriginal: raw,
       translated: '',
       isFallback: true,
-      note: 'Native CC (no DeepSeek API key)',
+      note: `${sourceLabel} (no DeepSeek API key)`,
     };
   }
 
@@ -251,6 +263,7 @@ export async function processCaptionWithDeepSeek(
               input.mode,
               input.targetLanguage,
               input.sourceLanguage,
+              inputSource,
             ),
           },
           {
@@ -276,7 +289,7 @@ export async function processCaptionWithDeepSeek(
         cleanedOriginal: raw,
         translated: '',
         isFallback: true,
-        note: `Native CC (DeepSeek ${detail})`,
+        note: `${sourceLabel} (DeepSeek ${detail})`,
       };
     }
 
@@ -287,7 +300,7 @@ export async function processCaptionWithDeepSeek(
         cleanedOriginal: raw,
         translated: '',
         isFallback: true,
-        note: 'Native CC (empty DeepSeek response)',
+        note: `${sourceLabel} (empty DeepSeek response)`,
       };
     }
 
@@ -308,7 +321,7 @@ export async function processCaptionWithDeepSeek(
       cleanedOriginal: raw,
       translated: '',
       isFallback: true,
-      note: `Native CC (DeepSeek ${reason})`,
+      note: `${sourceLabel} (DeepSeek ${reason})`,
     };
   } finally {
     clearTimeout(timer);

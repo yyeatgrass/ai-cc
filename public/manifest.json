@@ -2,15 +2,20 @@
   "manifest_version": 3,
   "name": "AI CC - Real-Time Bilingual Closed Captions",
   "version": "0.1.0",
-  "description": "Real-time bilingual Closed Captions that detect and translate native video captions with DeepSeek.",
+  "description": "Real-time bilingual Closed Captions using native video captions and local Video OCR with DeepSeek translation.",
   "permissions": [
     "activeTab",
     "storage",
-    "scripting"
+    "scripting",
+    "offscreen"
   ],
   "host_permissions": [
-    "https://api.deepseek.com/*"
+    "https://api.deepseek.com/*",
+    "https://tessdata.projectnaptha.com/*"
   ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  },
   "action": {
     "default_title": "AI CC - Bilingual Captions",
     "default_popup": "popup.html",

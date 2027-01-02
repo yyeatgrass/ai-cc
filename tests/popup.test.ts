@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { SOURCE_LANGUAGES, TARGET_LANGUAGES } from '../src/lib/constants';
+import { CAPTION_SOURCES, SOURCE_LANGUAGES, TARGET_LANGUAGES } from '../src/lib/constants';
 import { initPopup } from '../src/popup/index';
 import type { RuntimeMessage } from '../src/types/protocol';
 
@@ -28,6 +28,7 @@ class MockElement {
   disabled = false;
   textContent = '';
   className = '';
+  style: Record<string, string> = {};
   classList = new MockClassList();
   children: MockElement[] = [];
   private listeners = new Map<string, Listener[]>();
@@ -71,16 +72,22 @@ function createMockPopupDocument() {
   const elements = new Map<string, MockElement>([
     ['stateBadge', new MockElement('span', 'stateBadge')],
     ['toggleBtn', new MockElement('button', 'toggleBtn')],
+    ['adjustRegionBtn', new MockElement('button', 'adjustRegionBtn')],
+    ['resetRegionBtn', new MockElement('button', 'resetRegionBtn')],
     ['statusDot', new MockElement('span', 'statusDot')],
     ['statusMessage', new MockElement('span', 'statusMessage')],
+    ['ocrProgressWrap', new MockElement('div', 'ocrProgressWrap')],
+    ['ocrProgressBar', new MockElement('div', 'ocrProgressBar')],
     ['statusDetail', new MockElement('p', 'statusDetail')],
     ['settingsForm', new MockElement('form', 'settingsForm')],
     ['apiKeyInput', new MockElement('input', 'apiKeyInput')],
     ['apiKeySaved', new MockElement('span', 'apiKeySaved')],
     ['toggleKeyVisibility', new MockElement('button', 'toggleKeyVisibility')],
     ['saveKeyBtn', new MockElement('button', 'saveKeyBtn')],
+    ['captionSourceSelect', new MockElement('select', 'captionSourceSelect')],
     ['modeSelect', new MockElement('select', 'modeSelect')],
     ['sourceLanguageSelect', new MockElement('select', 'sourceLanguageSelect')],
+    ['sourceLanguageHint', new MockElement('p', 'sourceLanguageHint')],
     ['languageSelect', new MockElement('select', 'languageSelect')],
     ['fontSizeInput', new MockElement('input', 'fontSizeInput')],
     ['fontSizeValue', new MockElement('span', 'fontSizeValue')],
@@ -111,6 +118,7 @@ function createMockChrome(options?: {
 }) {
   const store = new Map<string, unknown>(Object.entries(options?.initialStore ?? {}));
   const sentMessages: RuntimeMessage[] = [];
+  const runtimeListeners: Array<(msg: RuntimeMessage) => void> = [];
 
   const local = {
     get: vi.fn(async (keys?: string | string[]) => {
@@ -155,58 +163,132 @@ function createMockChrome(options?: {
         return { ok: true };
       }),
       onMessage: {
-        addListener: vi.fn(),
+        addListener: vi.fn((fn: (msg: RuntimeMessage) => void) => {
+          runtimeListeners.push(fn);
+        }),
       },
     },
   };
 
-  return { chromeMock, store, local, sentMessages };
+  return { chromeMock, store, local, sentMessages, runtimeListeners };
 }
 
-describe('popup source language selection & initialization resilience', () => {
+describe('popup controls, caption source, OCR region, & initialization resilience', () => {
   const originalChrome = (globalThis as { chrome?: unknown }).chrome;
 
   afterEach(() => {
     (globalThis as { chrome?: unknown }).chrome = originalChrome;
   });
 
-  it('renders full-width language fields in popup.html without 2-column grid crowding', () => {
+  it('renders full-width dropdowns and OCR controls in popup.html without 2-column grid crowding', () => {
     const html = readFileSync(resolve(process.cwd(), 'popup.html'), 'utf8');
+    expect(html).toContain('id="captionSourceSelect"');
     expect(html).toContain('id="sourceLanguageSelect"');
     expect(html).toContain('id="languageSelect"');
+    expect(html).toContain('id="adjustRegionBtn"');
+    expect(html).toContain('id="resetRegionBtn"');
     expect(html).not.toContain('field-grid');
   });
 
-  it('populates all source & target languages, persists sourceLanguage selection, and reloads it', async () => {
+  it('populates caption sources and languages, persists selections, and reloads them', async () => {
     const { chromeMock, sentMessages } = createMockChrome();
     (globalThis as { chrome?: unknown }).chrome = chromeMock;
 
     const first = createMockPopupDocument();
     await initPopup(first.doc);
 
+    const captionSrcSelect = first.elements.get('captionSourceSelect')!;
     const srcSelect = first.elements.get('sourceLanguageSelect')!;
     const tgtSelect = first.elements.get('languageSelect')!;
 
+    expect(captionSrcSelect.options).toHaveLength(CAPTION_SOURCES.length);
     expect(srcSelect.options).toHaveLength(SOURCE_LANGUAGES.length);
     expect(tgtSelect.options).toHaveLength(TARGET_LANGUAGES.length);
+    expect(captionSrcSelect.value).toBe('auto');
     expect(srcSelect.disabled).toBe(false);
     expect(srcSelect.value).toBe('auto');
 
+    captionSrcSelect.value = 'video_ocr';
+    captionSrcSelect.dispatchEvent('change');
     srcSelect.value = 'ja';
     srcSelect.dispatchEvent('change');
     await new Promise((r) => setTimeout(r, 20));
 
     expect(
       sentMessages.some(
-        (m) => m.type === 'SETTINGS_UPDATED' && m.settings.sourceLanguage === 'ja',
+        (m) =>
+          m.type === 'SETTINGS_UPDATED' &&
+          m.settings.captionSource === 'video_ocr' &&
+          m.settings.sourceLanguage === 'ja',
       ),
     ).toBe(true);
 
-    // Reopen popup against the same storage and verify selection persisted
+    // Reopen popup against the same storage and verify selections persisted
     const reopened = createMockPopupDocument();
     await initPopup(reopened.doc);
+    expect(reopened.elements.get('captionSourceSelect')!.value).toBe('video_ocr');
     expect(reopened.elements.get('sourceLanguageSelect')!.value).toBe('ja');
     expect(reopened.elements.get('sourceLanguageSelect')!.disabled).toBe(false);
+  });
+
+  it('renders OCR loading progress, enables Adjust OCR Region when active, and dispatches editor commands', async () => {
+    const { chromeMock, sentMessages, runtimeListeners } = createMockChrome();
+    (globalThis as { chrome?: unknown }).chrome = chromeMock;
+
+    const { doc, elements } = createMockPopupDocument();
+    await initPopup(doc);
+
+    const adjustBtn = elements.get('adjustRegionBtn')!;
+    const resetBtn = elements.get('resetRegionBtn')!;
+    const badge = elements.get('stateBadge')!;
+    const progressWrap = elements.get('ocrProgressWrap')!;
+    const progressBar = elements.get('ocrProgressBar')!;
+    const srcHint = elements.get('sourceLanguageHint')!;
+
+    // Disabled while idle
+    expect(adjustBtn.disabled).toBe(true);
+
+    // Simulate OCR loading update on the current tab (101)
+    runtimeListeners[0]({
+      type: 'STATUS_UPDATE',
+      status: {
+        active: true,
+        tabId: 101,
+        phase: 'loading_ocr',
+        activeSource: 'video_ocr',
+        ocrProgress: 45,
+        message: 'Loading OCR (Japanese)… 45%',
+      },
+    });
+
+    expect(badge.textContent).toBe('Loading OCR');
+    expect(progressWrap.classList.contains('hidden')).toBe(false);
+    expect(progressBar.style.width).toBe('45%');
+    expect(adjustBtn.disabled).toBe(false);
+    // Source language is still 'auto', so OCR language hint should be visible
+    expect(srcHint.classList.contains('hidden')).toBe(false);
+
+    // Clicking Adjust OCR Region & Reset sends expected messages
+    adjustBtn.dispatchEvent('click');
+    resetBtn.dispatchEvent('click');
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(sentMessages.some((m) => m.type === 'OPEN_OCR_REGION_EDITOR')).toBe(true);
+    expect(sentMessages.some((m) => m.type === 'RESET_OCR_REGION')).toBe(true);
+
+    // Simulate active OCR status
+    runtimeListeners[0]({
+      type: 'STATUS_UPDATE',
+      status: {
+        active: true,
+        tabId: 101,
+        phase: 'ocr_active',
+        activeSource: 'video_ocr',
+        message: 'Reading Video Text (OCR — Japanese)',
+      },
+    });
+    expect(badge.textContent).toBe('Video OCR');
+    expect(progressWrap.classList.contains('hidden')).toBe(true);
   });
 
   it('allows choosing sourceLanguage even if chrome.tabs.query throws or GET_STATUS hangs', async () => {
