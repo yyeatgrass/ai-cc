@@ -5,7 +5,42 @@ import {
   buildDeepSeekUserPrompt,
   parseDeepSeekContent,
   processCaptionWithDeepSeek,
+  resolveNativeCcTranslator,
 } from '../src/lib/deepseek';
+
+describe('resolveNativeCcTranslator', () => {
+  it('prefers DeepSeek whenever DeepSeek API key is configured', () => {
+    const resolved = resolveNativeCcTranslator({
+      deepseekApiKey: 'sk-deepseek',
+      visionApiKey: 'sk-vision',
+      visionEndpoint: 'https://api.openai.com/v1/chat/completions',
+      visionModel: 'gpt-4o-mini',
+    });
+    expect(resolved).toEqual({
+      apiKey: 'sk-deepseek',
+      endpoint: DEEPSEEK_API_URL,
+      model: DEEPSEEK_MODEL,
+      providerLabel: 'DeepSeek',
+      allowEmptyKey: false,
+    });
+  });
+
+  it('falls back to configured Vision API endpoint when DeepSeek API key is blank', () => {
+    const resolved = resolveNativeCcTranslator({
+      deepseekApiKey: '   ',
+      visionApiKey: 'sk-vision-only',
+      visionEndpoint: 'https://api.openai.com/v1/chat/completions',
+      visionModel: 'gpt-4o-mini',
+    });
+    expect(resolved).toEqual({
+      apiKey: 'sk-vision-only',
+      endpoint: 'https://api.openai.com/v1/chat/completions',
+      model: 'gpt-4o-mini',
+      providerLabel: 'Vision API',
+      allowEmptyKey: false,
+    });
+  });
+});
 
 describe('DeepSeek prompt builders & response parser', () => {
   it('builds mode-specific system prompts and includes sourceLanguage when specified', () => {
@@ -139,7 +174,7 @@ describe('processCaptionWithDeepSeek', () => {
     });
   });
 
-  it('includes sourceLanguage in DeepSeek request', async () => {
+  it('supports Vision API text fallback with custom endpoint and model', async () => {
     const fetchSpy = vi.fn(async () => {
       return new Response(
         JSON.stringify({
@@ -160,15 +195,20 @@ describe('processCaptionWithDeepSeek', () => {
 
     const res = await processCaptionWithDeepSeek({
       rawText: 'こんにちは、みなさん。',
-      apiKey: 'sk-test-key',
+      apiKey: 'sk-vision',
+      endpoint: 'https://api.openai.com/v1/chat/completions',
+      model: 'gpt-4o-mini',
+      providerLabel: 'Vision API',
       mode: 'bilingual',
       sourceLanguage: 'ja',
       targetLanguage: 'zh-CN',
       fetchImpl: fetchSpy as unknown as typeof fetch,
     });
 
-    const [, init] = fetchSpy.mock.calls[0] as unknown as [string, RequestInit];
+    const [url, init] = fetchSpy.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe('https://api.openai.com/v1/chat/completions');
     const body = JSON.parse(init.body as string);
+    expect(body.model).toBe('gpt-4o-mini');
     expect(body.messages[0].content).toContain('Japanese (ja)');
     expect(res.translated).toBe('大家好。');
   });

@@ -1,18 +1,97 @@
-import type { CaptionMode, ExtensionSettings } from '../types/protocol';
+import type {
+  CaptionMode,
+  CaptionSource,
+  CaptureRegion,
+  ExtensionSettings,
+  VisionProviderId,
+} from '../types/protocol';
 
 export const DEEPSEEK_API_URL = 'https://api.deepseek.com/chat/completions';
 export const DEEPSEEK_MODEL = 'deepseek-chat';
 
 export const STORAGE_KEY = 'aiCcSettings';
 export const API_KEY_STORAGE_KEY = 'aiCcDeepSeekApiKey';
+export const VISION_API_KEY_STORAGE_KEY = 'aiCcVisionApiKey';
+export const CAPTURE_REGION_STORAGE_KEY = 'aiCcCaptureRegion';
 
 export const STATUS_READY = 'Ready';
 export const STATUS_CHECKING = 'Checking for native captions…';
 export const STATUS_LISTENING = 'Listening (Native CC)';
 export const STATUS_WAITING = 'Waiting for native captions… (enable CC on the video)';
+export const STATUS_VISION_ACTIVE = 'Reading Video Text (Vision API)';
+export const STATUS_VISION_MISSING_KEY =
+  'Add a Vision API key in popup to read burned-in video text';
+
+/**
+ * Default normalized capture region (`x: 0.03..0.97`, `y: 0.35..0.99`).
+ * Covers both centered hardcoded subtitles and bottom hardcoded subtitles out of the box.
+ */
+export const DEFAULT_CAPTURE_REGION: CaptureRegion = {
+  x: 0.03,
+  y: 0.35,
+  width: 0.94,
+  height: 0.64,
+};
+
+export interface VisionProviderPreset {
+  id: VisionProviderId;
+  label: string;
+  endpoint: string;
+  defaultModel: string;
+}
+
+export const VISION_PROVIDERS: readonly VisionProviderPreset[] = [
+  {
+    id: 'openai',
+    label: 'OpenAI',
+    endpoint: 'https://api.openai.com/v1/chat/completions',
+    defaultModel: 'gpt-4o-mini',
+  },
+  {
+    id: 'gemini',
+    label: 'Google Gemini',
+    endpoint: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+    defaultModel: 'gemini-2.5-flash',
+  },
+  {
+    id: 'openrouter',
+    label: 'OpenRouter',
+    endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+    defaultModel: 'google/gemini-2.5-flash',
+  },
+  {
+    id: 'dashscope',
+    label: 'Qwen / DashScope',
+    endpoint: 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions',
+    defaultModel: 'qwen-vl-plus',
+  },
+  {
+    id: 'siliconflow',
+    label: 'SiliconFlow',
+    endpoint: 'https://api.siliconflow.cn/v1/chat/completions',
+    defaultModel: 'Qwen/Qwen2.5-VL-7B-Instruct',
+  },
+  {
+    id: 'custom',
+    label: 'Custom (OpenAI-compatible)',
+    endpoint: '',
+    defaultModel: '',
+  },
+];
+
+export function getVisionProviderPreset(providerId: VisionProviderId): VisionProviderPreset {
+  return (
+    VISION_PROVIDERS.find((p) => p.id === providerId) ?? VISION_PROVIDERS[0]
+  );
+}
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   deepseekApiKey: '',
+  visionProvider: 'openai',
+  visionApiKey: '',
+  visionEndpoint: VISION_PROVIDERS[0].endpoint,
+  visionModel: VISION_PROVIDERS[0].defaultModel,
+  captionSource: 'auto',
   sourceLanguage: 'auto',
   targetLanguage: 'zh-CN',
   captionMode: 'bilingual',
@@ -53,6 +132,12 @@ export const CAPTION_MODES: readonly { value: CaptionMode; label: string }[] = [
   { value: 'bilingual', label: 'Bilingual (Cleaned + Translated)' },
   { value: 'translated_only', label: 'Translated only' },
   { value: 'cleanup_only', label: 'Cleanup only (Original language)' },
+];
+
+export const CAPTION_SOURCES: readonly { value: CaptionSource; label: string }[] = [
+  { value: 'auto', label: 'Auto (Native CC + Video Vision)' },
+  { value: 'native_cc', label: 'Native CC only' },
+  { value: 'video_vision', label: 'Video Vision (Burned-in Text)' },
 ];
 
 export function getLanguagePromptName(code: string): string {

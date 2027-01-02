@@ -4,13 +4,23 @@ import {
   STATUS_CHECKING,
   STATUS_LISTENING,
   STATUS_READY,
+  STATUS_VISION_ACTIVE,
   STATUS_WAITING,
   STORAGE_KEY,
+  VISION_API_KEY_STORAGE_KEY,
 } from '../lib/constants';
-import { processCaptionWithDeepSeek } from '../lib/deepseek';
+import { processCaptionWithDeepSeek, resolveNativeCcTranslator } from '../lib/deepseek';
 import { deriveNativeCcStatus } from '../lib/original-cc';
-import { loadSettings } from '../lib/storage';
+import {
+  loadCaptureRegion,
+  loadSettings,
+  resetCaptureRegion,
+  saveCaptureRegion,
+} from '../lib/storage';
+import { VisionCaptionDeduplicator } from '../lib/video-frame';
+import { extractAndTranslateVideoFrame, hasUsableVisionConfig } from '../lib/vision';
 import type {
+  CaptionInputSource,
   ExtensionSettings,
   OriginalCcProbeResult,
   RuntimeMessage,
@@ -26,11 +36,16 @@ let currentStatus: SessionStatus = {
 };
 
 const captionState = new CaptionStateManager();
+const visionDeduplicator = new VisionCaptionDeduplicator();
 
 let cachedSettings: ExtensionSettings | null = null;
 let sessionToken = 0;
 let captionSeq = 0;
 let lastRenderedCaptionSeq = 0;
+
+let activeMode: CaptionInputSource | null = null;
+let visionFrameInFlight = false;
+let pendingVisionFrame: { tabId: number; imageDataUrl: string } | null = null;
 
 function isRestrictedUrl(url: string | undefined): boolean {
   if (!url) return true;
@@ -89,6 +104,60 @@ function broadcastStatus(status: SessionStatus): void {
     });
 }
 
+function hasNativeCaptionSource(probe: OriginalCcProbeResult): boolean {
+  return (
+    probe.hasDomCaption ||
+    probe.hasLoadedCues ||
+    probe.hasTrack ||
+    Boolean(probe.initialText && probe.initialText.trim().length > 0)
+  );
+}
+
+async function activateVideoVision(
+  tabId: number,
+  settings: ExtensionSettings,
+  tokenAtStart: number,
+): Promise<void> {
+  activeMode = 'video_vision';
+  visionDeduplicator.reset();
+  visionFrameInFlight = false;
+  pendingVisionFrame = null;
+
+  const configCheck = hasUsableVisionConfig(settings);
+
+  await sendToTab(tabId, {
+    type: 'CONTENT_SET_VISION_ACTIVE',
+    enabled: true,
+  });
+
+  if (tokenAtStart !== sessionToken || activeTabId !== tabId || activeMode !== 'video_vision') {
+    return;
+  }
+
+  broadcastStatus({
+    active: true,
+    tabId,
+    phase: 'vision_active',
+    activeSource: 'video_vision',
+    message: STATUS_VISION_ACTIVE,
+    warning: configCheck.ok ? undefined : configCheck.reason,
+  });
+}
+
+async function yieldToNativeCc(tabId: number): Promise<void> {
+  if (activeMode === 'video_vision') {
+    activeMode = 'native_cc';
+    visionFrameInFlight = false;
+    pendingVisionFrame = null;
+    await sendToTab(tabId, {
+      type: 'CONTENT_SET_VISION_ACTIVE',
+      enabled: false,
+    });
+  } else {
+    activeMode = 'native_cc';
+  }
+}
+
 async function processNativeCaption(
   tabId: number,
   text: string,
@@ -104,9 +173,15 @@ async function processNativeCaption(
       ? settings.sourceLanguage
       : trackLanguage;
 
+  const translator = resolveNativeCcTranslator(settings);
+
   const processed = await processCaptionWithDeepSeek({
     rawText: text,
-    apiKey: settings.deepseekApiKey,
+    apiKey: translator.apiKey,
+    endpoint: translator.endpoint,
+    model: translator.model,
+    providerLabel: translator.providerLabel,
+    allowEmptyKey: translator.allowEmptyKey,
     mode: modeAtCall,
     sourceLanguage: effectiveSourceLanguage,
     targetLanguage: settings.targetLanguage,
@@ -134,9 +209,211 @@ async function processNativeCaption(
     active: true,
     tabId,
     phase: 'listening',
+    activeSource: 'native_cc',
     message: STATUS_LISTENING,
     warning: caption.isFallback ? caption.note : undefined,
   });
+}
+
+async function handleVisionFrameRequest(
+  tabId: number,
+  imageDataUrl: string,
+): Promise<{ ok: boolean; skipped?: boolean }> {
+  if (activeTabId !== tabId || activeMode !== 'video_vision') {
+    return { ok: true, skipped: true };
+  }
+
+  if (visionFrameInFlight) {
+    // Coalesce to the most recent frame instead of queuing parallel API calls
+    pendingVisionFrame = { tabId, imageDataUrl };
+    return { ok: true, skipped: true };
+  }
+
+  const tokenAtStart = sessionToken;
+  const settings = await getLatestSettings();
+  const modeAtCall = settings.captionMode;
+
+  const configCheck = hasUsableVisionConfig(settings);
+  if (!configCheck.ok) {
+    if (currentStatus.warning !== configCheck.reason) {
+      broadcastStatus({
+        active: true,
+        tabId,
+        phase: 'vision_active',
+        activeSource: 'video_vision',
+        message: STATUS_VISION_ACTIVE,
+        warning: configCheck.reason,
+      });
+    }
+    return { ok: true, skipped: true };
+  }
+
+  visionFrameInFlight = true;
+  try {
+    const result = await extractAndTranslateVideoFrame({
+      imageDataUrl,
+      apiKey: settings.visionApiKey,
+      endpoint: settings.visionEndpoint,
+      model: settings.visionModel,
+      provider: settings.visionProvider,
+      mode: modeAtCall,
+      sourceLanguage: settings.sourceLanguage,
+      targetLanguage: settings.targetLanguage,
+      recentContext: captionState.getRecentContext(),
+    });
+
+    if (tokenAtStart !== sessionToken || activeTabId !== tabId || activeMode !== 'video_vision') {
+      return { ok: false, skipped: true };
+    }
+
+    if (result.error) {
+      broadcastStatus({
+        active: true,
+        tabId,
+        phase: 'vision_active',
+        activeSource: 'video_vision',
+        message: STATUS_VISION_ACTIVE,
+        warning: result.error,
+      });
+      return { ok: false };
+    }
+
+    if (!result.hasText) {
+      visionDeduplicator.recordEmpty();
+      if (currentStatus.warning) {
+        broadcastStatus({
+          active: true,
+          tabId,
+          phase: 'vision_active',
+          activeSource: 'video_vision',
+          message: STATUS_VISION_ACTIVE,
+        });
+      }
+      return { ok: true };
+    }
+
+    const acceptedOriginal = visionDeduplicator.accept(result.original);
+    if (!acceptedOriginal) {
+      if (currentStatus.warning) {
+        broadcastStatus({
+          active: true,
+          tabId,
+          phase: 'vision_active',
+          activeSource: 'video_vision',
+          message: STATUS_VISION_ACTIVE,
+        });
+      }
+      return { ok: true };
+    }
+
+    const seq = ++captionSeq;
+    lastRenderedCaptionSeq = seq;
+
+    const caption = captionState.commit(
+      acceptedOriginal,
+      modeAtCall,
+      {
+        cleanedOriginal: acceptedOriginal,
+        translated: result.translated,
+        isFallback: false,
+      },
+      Date.now(),
+    );
+
+    await sendToTab(tabId, {
+      type: 'CONTENT_SHOW_CAPTION',
+      caption,
+    });
+
+    broadcastStatus({
+      active: true,
+      tabId,
+      phase: 'vision_active',
+      activeSource: 'video_vision',
+      message: STATUS_VISION_ACTIVE,
+    });
+
+    return { ok: true };
+  } finally {
+    visionFrameInFlight = false;
+    const queued = pendingVisionFrame;
+    pendingVisionFrame = null;
+    if (
+      queued &&
+      tokenAtStart === sessionToken &&
+      activeTabId === queued.tabId &&
+      activeMode === 'video_vision'
+    ) {
+      void handleVisionFrameRequest(queued.tabId, queued.imageDataUrl);
+    }
+  }
+}
+
+async function startMonitorOnTab(
+  tabId: number,
+  settings: ExtensionSettings,
+  tokenAtStart: number,
+): Promise<SessionStatus> {
+  const captureRegion = await loadCaptureRegion();
+  await ensureContentScript(tabId);
+  await sendToTab(tabId, {
+    type: 'CONTENT_UPDATE_STYLE',
+    fontSize: settings.fontSize,
+  });
+
+  const monitorRes = await sendToTab<{ ok?: boolean; probe?: OriginalCcProbeResult }>(tabId, {
+    type: 'CONTENT_START_CC_MONITOR',
+    sourceLanguage: settings.sourceLanguage,
+    captionSource: settings.captionSource,
+    captureRegion,
+  });
+
+  if (tokenAtStart !== sessionToken || activeTabId !== tabId) {
+    return currentStatus;
+  }
+
+  const probe: OriginalCcProbeResult = monitorRes?.probe ?? {
+    hasTrack: false,
+    hasLoadedCues: false,
+    hasDomCaption: false,
+  };
+
+  if (settings.captionSource === 'video_vision') {
+    await activateVideoVision(tabId, settings, tokenAtStart);
+    return currentStatus;
+  }
+
+  if (settings.captionSource === 'native_cc') {
+    activeMode = 'native_cc';
+    const status: SessionStatus = {
+      ...deriveNativeCcStatus(tabId, probe),
+      activeSource: 'native_cc',
+    };
+    broadcastStatus(status);
+    if (probe.initialText) {
+      void processNativeCaption(tabId, probe.initialText, probe.trackLanguage);
+    }
+    return currentStatus;
+  }
+
+  // captionSource === 'auto': Native CC first, automatic Video Vision fallback when absent
+  if (hasNativeCaptionSource(probe)) {
+    activeMode = 'native_cc';
+    broadcastStatus({
+      active: true,
+      tabId,
+      phase: 'listening',
+      activeSource: 'native_cc',
+      message: STATUS_LISTENING,
+    });
+    if (probe.initialText) {
+      void processNativeCaption(tabId, probe.initialText, probe.trackLanguage);
+    }
+    return currentStatus;
+  }
+
+  await activateVideoVision(tabId, settings, tokenAtStart);
+  return currentStatus;
 }
 
 async function handleStartCapture(requestedTabId?: number): Promise<SessionStatus> {
@@ -185,15 +462,13 @@ async function handleStartCapture(requestedTabId?: number): Promise<SessionStatu
   const tokenAtStart = sessionToken;
   captionSeq = 0;
   lastRenderedCaptionSeq = 0;
+  activeMode = null;
+  visionFrameInFlight = false;
+  pendingVisionFrame = null;
   captionState.reset();
+  visionDeduplicator.reset();
 
   try {
-    await ensureContentScript(tabId);
-    await sendToTab(tabId, {
-      type: 'CONTENT_UPDATE_STYLE',
-      fontSize: settings.fontSize,
-    });
-
     activeTabId = tabId;
     broadcastStatus({
       active: true,
@@ -202,31 +477,10 @@ async function handleStartCapture(requestedTabId?: number): Promise<SessionStatu
       message: STATUS_CHECKING,
     });
 
-    const monitorRes = await sendToTab<{ ok?: boolean; probe?: OriginalCcProbeResult }>(tabId, {
-      type: 'CONTENT_START_CC_MONITOR',
-      sourceLanguage: settings.sourceLanguage,
-    });
-
-    if (tokenAtStart !== sessionToken || activeTabId !== tabId) {
-      return currentStatus;
-    }
-
-    const probe: OriginalCcProbeResult = monitorRes?.probe ?? {
-      hasTrack: false,
-      hasLoadedCues: false,
-      hasDomCaption: false,
-    };
-
-    const status = deriveNativeCcStatus(tabId, probe);
-    broadcastStatus(status);
-
-    if (probe.initialText) {
-      void processNativeCaption(tabId, probe.initialText, probe.trackLanguage);
-    }
-
-    return currentStatus;
+    return await startMonitorOnTab(tabId, settings, tokenAtStart);
   } catch (err) {
     activeTabId = null;
+    activeMode = null;
     const errorMessage =
       err instanceof Error ? err.message : 'Unable to start captions on this tab.';
     const errorStatus: SessionStatus = {
@@ -245,7 +499,11 @@ async function handleStopCapture(): Promise<SessionStatus> {
   const previousTabId = activeTabId ?? currentStatus.tabId;
   sessionToken++;
   activeTabId = null;
+  activeMode = null;
+  visionFrameInFlight = false;
+  pendingVisionFrame = null;
   captionState.reset();
+  visionDeduplicator.reset();
 
   if (previousTabId !== null) {
     await sendToTab(previousTabId, { type: 'CONTENT_STOP' });
@@ -265,17 +523,56 @@ async function handleSettingsUpdated(settings: ExtensionSettings): Promise<void>
   const previous = cachedSettings;
   cachedSettings = settings;
 
-  if (activeTabId !== null) {
-    if (!previous || previous.fontSize !== settings.fontSize) {
-      await sendToTab(activeTabId, {
-        type: 'CONTENT_UPDATE_STYLE',
-        fontSize: settings.fontSize,
-      });
-    }
-    if (!previous || previous.sourceLanguage !== settings.sourceLanguage) {
-      await sendToTab(activeTabId, {
-        type: 'CONTENT_UPDATE_SOURCE_LANGUAGE',
-        sourceLanguage: settings.sourceLanguage,
+  if (activeTabId === null) return;
+  const tabId = activeTabId;
+
+  if (!previous || previous.fontSize !== settings.fontSize) {
+    await sendToTab(tabId, {
+      type: 'CONTENT_UPDATE_STYLE',
+      fontSize: settings.fontSize,
+    });
+  }
+
+  const sourceLangChanged = !previous || previous.sourceLanguage !== settings.sourceLanguage;
+  const captionSourceChanged = !previous || previous.captionSource !== settings.captionSource;
+
+  if (sourceLangChanged) {
+    await sendToTab(tabId, {
+      type: 'CONTENT_UPDATE_SOURCE_LANGUAGE',
+      sourceLanguage: settings.sourceLanguage,
+    });
+  }
+
+  if (captionSourceChanged) {
+    await startMonitorOnTab(tabId, settings, sessionToken);
+    return;
+  }
+
+  const visionConfigChanged =
+    !previous ||
+    previous.visionProvider !== settings.visionProvider ||
+    previous.visionApiKey !== settings.visionApiKey ||
+    previous.visionEndpoint !== settings.visionEndpoint ||
+    previous.visionModel !== settings.visionModel ||
+    previous.targetLanguage !== settings.targetLanguage ||
+    previous.captionMode !== settings.captionMode ||
+    sourceLangChanged;
+
+  if (visionConfigChanged && activeMode === 'video_vision') {
+    visionDeduplicator.reset();
+    const configCheck = hasUsableVisionConfig(settings);
+    broadcastStatus({
+      active: true,
+      tabId,
+      phase: 'vision_active',
+      activeSource: 'video_vision',
+      message: STATUS_VISION_ACTIVE,
+      warning: configCheck.ok ? undefined : configCheck.reason,
+    });
+    if (configCheck.ok) {
+      await sendToTab(tabId, {
+        type: 'CONTENT_SET_VISION_ACTIVE',
+        enabled: true,
       });
     }
   }
@@ -284,7 +581,13 @@ async function handleSettingsUpdated(settings: ExtensionSettings): Promise<void>
 // Keep background and active tab synced even if the popup closes immediately after saving.
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== 'local') return;
-  if (!(STORAGE_KEY in changes) && !(API_KEY_STORAGE_KEY in changes)) return;
+  if (
+    !(STORAGE_KEY in changes) &&
+    !(API_KEY_STORAGE_KEY in changes) &&
+    !(VISION_API_KEY_STORAGE_KEY in changes)
+  ) {
+    return;
+  }
 
   void loadSettings().then((settings) => handleSettingsUpdated(settings));
 });
@@ -319,6 +622,46 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
       return true;
     }
 
+    case 'OPEN_CAPTURE_REGION_EDITOR': {
+      if (activeTabId === null) {
+        sendResponse({ ok: false });
+        return false;
+      }
+      const tabId = activeTabId;
+      void loadCaptureRegion().then(async (region) => {
+        await sendToTab(tabId, {
+          type: 'CONTENT_SET_CAPTURE_REGION_EDIT',
+          editing: true,
+          region,
+        });
+        sendResponse({ ok: true });
+      });
+      return true;
+    }
+
+    case 'RESET_CAPTURE_REGION': {
+      void resetCaptureRegion().then(async (region) => {
+        visionDeduplicator.reset();
+        if (activeTabId !== null) {
+          await sendToTab(activeTabId, {
+            type: 'CONTENT_SET_CAPTURE_REGION_EDIT',
+            editing: false,
+            region,
+          });
+        }
+        sendResponse({ ok: true, region });
+      });
+      return true;
+    }
+
+    case 'CAPTURE_REGION_UPDATED': {
+      void saveCaptureRegion(message.region).then((region) => {
+        visionDeduplicator.reset();
+        sendResponse({ ok: true, region });
+      });
+      return true;
+    }
+
     case 'ORIGINAL_CC_TEXT': {
       const senderTabId = sender.tab?.id;
       if (
@@ -329,16 +672,24 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
         return false;
       }
 
-      if (currentStatus.phase !== 'listening') {
-        broadcastStatus({
-          active: true,
-          tabId: activeTabId,
-          phase: 'listening',
-          message: STATUS_LISTENING,
-        });
-      }
-
-      void processNativeCaption(activeTabId, message.text, message.trackLanguage);
+      const tabId = activeTabId;
+      void getLatestSettings().then(async (settings) => {
+        if (activeTabId !== tabId) return;
+        if (settings.captionSource === 'video_vision') {
+          return;
+        }
+        await yieldToNativeCc(tabId);
+        if (currentStatus.phase !== 'listening') {
+          broadcastStatus({
+            active: true,
+            tabId,
+            phase: 'listening',
+            activeSource: 'native_cc',
+            message: STATUS_LISTENING,
+          });
+        }
+        void processNativeCaption(tabId, message.text, message.trackLanguage);
+      });
       sendResponse({ ok: true });
       return false;
     }
@@ -353,26 +704,76 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
         return false;
       }
 
-      if (message.available) {
-        if (currentStatus.phase !== 'listening') {
+      const tabId = activeTabId;
+      void getLatestSettings().then(async (settings) => {
+        if (activeTabId !== tabId) return;
+        if (settings.captionSource === 'video_vision') {
+          return;
+        }
+
+        if (message.available) {
+          await yieldToNativeCc(tabId);
+          if (currentStatus.phase !== 'listening') {
+            broadcastStatus({
+              active: true,
+              tabId,
+              phase: 'listening',
+              activeSource: 'native_cc',
+              message: STATUS_LISTENING,
+            });
+          }
+        } else if (settings.captionSource === 'auto') {
+          if (activeMode !== 'video_vision') {
+            await activateVideoVision(tabId, settings, sessionToken);
+          }
+        } else if (currentStatus.phase !== 'waiting') {
           broadcastStatus({
             active: true,
-            tabId: activeTabId,
-            phase: 'listening',
-            message: STATUS_LISTENING,
+            tabId,
+            phase: 'waiting',
+            activeSource: 'native_cc',
+            message: STATUS_WAITING,
           });
         }
-      } else if (currentStatus.phase !== 'waiting') {
-        broadcastStatus({
-          active: true,
-          tabId: activeTabId,
-          phase: 'waiting',
-          message: STATUS_WAITING,
-        });
-      }
+      });
 
       sendResponse({ ok: true });
       return false;
+    }
+
+    case 'VISION_FRAME_REQUEST': {
+      const senderTabId = sender.tab?.id;
+      if (
+        activeTabId === null ||
+        (typeof senderTabId === 'number' && senderTabId !== activeTabId)
+      ) {
+        sendResponse({ ok: false, skipped: true });
+        return false;
+      }
+
+      void handleVisionFrameRequest(activeTabId, message.imageDataUrl).then((res) => {
+        sendResponse(res);
+      });
+      return true;
+    }
+
+    case 'CAPTURE_VISIBLE_TAB_REQUEST': {
+      const senderTab = sender.tab;
+      if (
+        activeTabId === null ||
+        !senderTab ||
+        senderTab.id !== activeTabId ||
+        typeof senderTab.windowId !== 'number'
+      ) {
+        sendResponse({ ok: false });
+        return false;
+      }
+
+      chrome.tabs
+        .captureVisibleTab(senderTab.windowId, { format: 'png' })
+        .then((dataUrl) => sendResponse({ ok: true, dataUrl }))
+        .catch(() => sendResponse({ ok: false }));
+      return true;
     }
 
     default:
@@ -396,34 +797,11 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     }
 
     const tokenAtNav = sessionToken;
-    // Re-inject overlay and native CC monitor after full page navigation
+    // Re-inject overlay, native CC monitor, and Vision loop after full page navigation
     void (async () => {
       try {
         const settings = await getLatestSettings();
-        await ensureContentScript(tabId);
-        await sendToTab(tabId, {
-          type: 'CONTENT_UPDATE_STYLE',
-          fontSize: settings.fontSize,
-        });
-        const monitorRes = await sendToTab<{ ok?: boolean; probe?: OriginalCcProbeResult }>(tabId, {
-          type: 'CONTENT_START_CC_MONITOR',
-          sourceLanguage: settings.sourceLanguage,
-        });
-
-        if (tokenAtNav !== sessionToken || activeTabId !== tabId) return;
-
-        const probe: OriginalCcProbeResult = monitorRes?.probe ?? {
-          hasTrack: false,
-          hasLoadedCues: false,
-          hasDomCaption: false,
-        };
-
-        const status = deriveNativeCcStatus(tabId, probe);
-        broadcastStatus(status);
-
-        if (probe.initialText) {
-          void processNativeCaption(tabId, probe.initialText, probe.trackLanguage);
-        }
+        await startMonitorOnTab(tabId, settings, tokenAtNav);
       } catch {
         // Ignore transient injection errors
       }

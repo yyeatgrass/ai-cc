@@ -1,15 +1,18 @@
 {
   "manifest_version": 3,
   "name": "AI CC - Real-Time Bilingual Closed Captions",
-  "version": "0.1.0",
-  "description": "Real-time bilingual Closed Captions that detect and translate native video captions with DeepSeek.",
+  "version": "0.2.0",
+  "description": "Real-time bilingual Closed Captions with native caption detection and Vision API burned-in video subtitle extraction.",
   "permissions": [
     "activeTab",
     "storage",
     "scripting"
   ],
   "host_permissions": [
-    "https://api.deepseek.com/*"
+    "https://api.deepseek.com/*",
+    "https://*/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
   ],
   "action": {
     "default_title": "AI CC - Bilingual Captions",

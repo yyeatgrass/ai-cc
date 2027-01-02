@@ -1,13 +1,28 @@
-import type { CaptionMode, ExtensionSettings } from '../types/protocol';
+import type {
+  CaptionMode,
+  CaptionSource,
+  CaptureRegion,
+  ExtensionSettings,
+  VisionProviderId,
+} from '../types/protocol';
 import {
   API_KEY_STORAGE_KEY,
   CAPTION_MODES,
+  CAPTION_SOURCES,
+  CAPTURE_REGION_STORAGE_KEY,
+  DEFAULT_CAPTURE_REGION,
   DEFAULT_SETTINGS,
   SOURCE_LANGUAGES,
   STORAGE_KEY,
+  VISION_API_KEY_STORAGE_KEY,
+  VISION_PROVIDERS,
+  getVisionProviderPreset,
 } from './constants';
+import { clampCaptureRegion } from './video-frame';
 
 const VALID_MODES = new Set<CaptionMode>(CAPTION_MODES.map((m) => m.value));
+const VALID_SOURCES = new Set<CaptionSource>(CAPTION_SOURCES.map((s) => s.value));
+const VALID_PROVIDERS = new Set<VisionProviderId>(VISION_PROVIDERS.map((p) => p.id));
 const SOURCE_LANGUAGE_BY_LOWER = new Map<string, string>(
   SOURCE_LANGUAGES.map((l) => [l.code.toLowerCase(), l.code]),
 );
@@ -35,7 +50,8 @@ function getStorageState(storageArea: object): StorageState {
 
 export function sanitizeSettings(
   raw: Partial<ExtensionSettings> | undefined,
-  authoritativeApiKey?: string,
+  authoritativeDeepSeekApiKey?: string,
+  authoritativeVisionApiKey?: string,
 ): ExtensionSettings {
   const fontSize =
     typeof raw?.fontSize === 'number' && Number.isFinite(raw.fontSize)
@@ -46,6 +62,36 @@ export function sanitizeSettings(
     raw?.captionMode && VALID_MODES.has(raw.captionMode)
       ? raw.captionMode
       : DEFAULT_SETTINGS.captionMode;
+
+  const captionSource =
+    raw?.captionSource && VALID_SOURCES.has(raw.captionSource)
+      ? raw.captionSource
+      : DEFAULT_SETTINGS.captionSource;
+
+  const visionProvider =
+    raw?.visionProvider && VALID_PROVIDERS.has(raw.visionProvider)
+      ? raw.visionProvider
+      : DEFAULT_SETTINGS.visionProvider;
+
+  const preset = getVisionProviderPreset(visionProvider);
+
+  const rawEndpoint =
+    typeof raw?.visionEndpoint === 'string' ? raw.visionEndpoint.trim() : '';
+  const visionEndpoint =
+    rawEndpoint.length > 0
+      ? rawEndpoint
+      : visionProvider === 'custom'
+        ? ''
+        : preset.endpoint;
+
+  const rawModel =
+    typeof raw?.visionModel === 'string' ? raw.visionModel.trim() : '';
+  const visionModel =
+    rawModel.length > 0
+      ? rawModel
+      : visionProvider === 'custom'
+        ? ''
+        : preset.defaultModel;
 
   const rawSourceLang =
     typeof raw?.sourceLanguage === 'string' ? raw.sourceLanguage.trim() : '';
@@ -60,14 +106,26 @@ export function sanitizeSettings(
       : DEFAULT_SETTINGS.targetLanguage;
 
   const deepseekApiKey =
-    typeof authoritativeApiKey === 'string'
-      ? authoritativeApiKey.trim()
+    typeof authoritativeDeepSeekApiKey === 'string'
+      ? authoritativeDeepSeekApiKey.trim()
       : typeof raw?.deepseekApiKey === 'string'
         ? raw.deepseekApiKey.trim()
         : '';
 
+  const visionApiKey =
+    typeof authoritativeVisionApiKey === 'string'
+      ? authoritativeVisionApiKey.trim()
+      : typeof raw?.visionApiKey === 'string'
+        ? raw.visionApiKey.trim()
+        : '';
+
   return {
     deepseekApiKey,
+    visionProvider,
+    visionApiKey,
+    visionEndpoint,
+    visionModel,
+    captionSource,
     sourceLanguage,
     targetLanguage,
     captionMode,
@@ -78,13 +136,21 @@ export function sanitizeSettings(
 export async function loadSettings(): Promise<ExtensionSettings> {
   const storageArea = chrome.storage.local;
   const state = getStorageState(storageArea);
-  const result = await storageArea.get([STORAGE_KEY, API_KEY_STORAGE_KEY]);
+  const result = await storageArea.get([
+    STORAGE_KEY,
+    API_KEY_STORAGE_KEY,
+    VISION_API_KEY_STORAGE_KEY,
+  ]);
   const rawSettings = result[STORAGE_KEY] as Partial<ExtensionSettings> | undefined;
-  const storedApiKey =
+  const storedDeepSeekKey =
     typeof result[API_KEY_STORAGE_KEY] === 'string'
       ? (result[API_KEY_STORAGE_KEY] as string)
       : undefined;
-  const settings = sanitizeSettings(rawSettings, storedApiKey);
+  const storedVisionKey =
+    typeof result[VISION_API_KEY_STORAGE_KEY] === 'string'
+      ? (result[VISION_API_KEY_STORAGE_KEY] as string)
+      : undefined;
+  const settings = sanitizeSettings(rawSettings, storedDeepSeekKey, storedVisionKey);
   if (state.pendingColdWrites === 0) {
     state.cachedSettings = settings;
   }
@@ -110,6 +176,7 @@ export function saveSettings(
     const immediateWrite = storageArea.set({
       [STORAGE_KEY]: next,
       [API_KEY_STORAGE_KEY]: next.deepseekApiKey,
+      [VISION_API_KEY_STORAGE_KEY]: next.visionApiKey,
     });
 
     const task = state.writeQueue
@@ -130,11 +197,16 @@ export function saveSettings(
   }
 
   // Cold-write path: serialize read-modify-write so concurrent initial edits never clobber one another.
+  const immediateKeyPatch: Record<string, string> = {};
+  if (typeof partial.deepseekApiKey === 'string') {
+    immediateKeyPatch[API_KEY_STORAGE_KEY] = partial.deepseekApiKey.trim();
+  }
+  if (typeof partial.visionApiKey === 'string') {
+    immediateKeyPatch[VISION_API_KEY_STORAGE_KEY] = partial.visionApiKey.trim();
+  }
   const immediateKeyWrite =
-    typeof partial.deepseekApiKey === 'string'
-      ? storageArea.set({
-          [API_KEY_STORAGE_KEY]: partial.deepseekApiKey.trim(),
-        })
+    Object.keys(immediateKeyPatch).length > 0
+      ? storageArea.set(immediateKeyPatch)
       : undefined;
 
   state.pendingColdWrites++;
@@ -144,17 +216,26 @@ export function saveSettings(
       if (immediateKeyWrite) {
         await immediateKeyWrite;
       }
-      const result = await storageArea.get([STORAGE_KEY, API_KEY_STORAGE_KEY]);
+      const result = await storageArea.get([
+        STORAGE_KEY,
+        API_KEY_STORAGE_KEY,
+        VISION_API_KEY_STORAGE_KEY,
+      ]);
       const rawSettings = result[STORAGE_KEY] as Partial<ExtensionSettings> | undefined;
-      const storedApiKey =
+      const storedDeepSeekKey =
         typeof result[API_KEY_STORAGE_KEY] === 'string'
           ? (result[API_KEY_STORAGE_KEY] as string)
           : undefined;
-      const current = sanitizeSettings(rawSettings, storedApiKey);
+      const storedVisionKey =
+        typeof result[VISION_API_KEY_STORAGE_KEY] === 'string'
+          ? (result[VISION_API_KEY_STORAGE_KEY] as string)
+          : undefined;
+      const current = sanitizeSettings(rawSettings, storedDeepSeekKey, storedVisionKey);
       const next = sanitizeSettings({ ...current, ...partial });
       await storageArea.set({
         [STORAGE_KEY]: next,
         [API_KEY_STORAGE_KEY]: next.deepseekApiKey,
+        [VISION_API_KEY_STORAGE_KEY]: next.visionApiKey,
       });
       state.cachedSettings = next;
       return next;
@@ -172,4 +253,26 @@ export function saveSettings(
 
 export function saveApiKey(apiKey: string): Promise<ExtensionSettings> {
   return saveSettings({ deepseekApiKey: apiKey });
+}
+
+export function saveVisionApiKey(apiKey: string): Promise<ExtensionSettings> {
+  return saveSettings({ visionApiKey: apiKey });
+}
+
+export async function loadCaptureRegion(): Promise<CaptureRegion> {
+  const result = await chrome.storage.local.get([CAPTURE_REGION_STORAGE_KEY]);
+  const raw = result[CAPTURE_REGION_STORAGE_KEY] as Partial<CaptureRegion> | undefined;
+  return clampCaptureRegion(raw);
+}
+
+export async function saveCaptureRegion(
+  region: Partial<CaptureRegion>,
+): Promise<CaptureRegion> {
+  const safe = clampCaptureRegion(region);
+  await chrome.storage.local.set({ [CAPTURE_REGION_STORAGE_KEY]: safe });
+  return safe;
+}
+
+export async function resetCaptureRegion(): Promise<CaptureRegion> {
+  return saveCaptureRegion(DEFAULT_CAPTURE_REGION);
 }

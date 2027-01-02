@@ -1,3 +1,4 @@
+import { DEFAULT_CAPTURE_REGION } from '../lib/constants';
 import {
   AI_CC_HOST_ID,
   OriginalCaptionDeduplicator,
@@ -6,8 +7,24 @@ import {
   isOwnOverlayNode,
   selectBestTextTrack,
 } from '../lib/original-cc';
+import {
+  MIN_CAPTURE_REGION_HEIGHT,
+  MIN_CAPTURE_REGION_WIDTH,
+  VISION_JPEG_QUALITY,
+  VISION_MAX_IMAGE_WIDTH,
+  VISION_SAMPLE_INTERVAL_MS,
+  clampCaptureRegion,
+  computeGrayscaleSignature,
+  computeRegionOverlayRect,
+  computeScaledDimensions,
+  computeVideoCropRect,
+  computeViewportCropRect,
+  hasFrameChanged,
+} from '../lib/video-frame';
 import type {
   CaptionPayload,
+  CaptionSource,
+  CaptureRegion,
   OriginalCcProbeResult,
   RuntimeMessage,
   SessionStatus,
@@ -24,10 +41,13 @@ if (!window.__AI_CC_CONTENT_INITIALIZED__) {
   initOverlayController();
 }
 
+type ResizeHandleDir = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
+
 function initOverlayController(): void {
   const HOST_ID = AI_CC_HOST_ID;
   const STALE_CAPTION_MS = 12_000;
   const DOM_OBSERVER_DEBOUNCE_MS = 180;
+  const COALESCE_RETRY_DELAY_MS = 250;
 
   let hostEl: HTMLDivElement | null = null;
   let shadowRoot: ShadowRoot | null = null;
@@ -36,6 +56,8 @@ function initOverlayController(): void {
   let secondaryEl: HTMLDivElement | null = null;
   let noteEl: HTMLDivElement | null = null;
   let statusPillEl: HTMLDivElement | null = null;
+  let regionToolbarBtnEl: HTMLButtonElement | null = null;
+  let captureRegionEl: HTMLDivElement | null = null;
 
   let fontSize = 20;
   let isActive = false;
@@ -49,6 +71,7 @@ function initOverlayController(): void {
   // Original CC monitor state
   let ccMonitoring = false;
   let preferredSourceLanguage = 'auto';
+  let currentCaptionSource: CaptionSource = 'auto';
   const ccDeduplicator = new OriginalCaptionDeduplicator();
   let ccObservedVideo: HTMLVideoElement | null = null;
   let ccActiveTrack: TextTrack | null = null;
@@ -57,6 +80,20 @@ function initOverlayController(): void {
   let ccMutationObserver: MutationObserver | null = null;
   let ccDomScanTimer: number | null = null;
   let ccHadAvailableSource = false;
+
+  // Video Vision capture state
+  let visionEnabled = false;
+  let captureRegion: CaptureRegion = { ...DEFAULT_CAPTURE_REGION };
+  let captureRegionEditing = false;
+  let visionIntervalId: number | null = null;
+  let visionCoalesceTimerId: number | null = null;
+  let visionInFlight = false;
+  let visionPendingCoalesce = false;
+  let lastFrameSignature: Uint8Array | null = null;
+  let taintedVideoSrc: string | null = null;
+
+  // Reusable offscreen canvas for clean color JPEG frame capture
+  let frameCanvas: HTMLCanvasElement | null = null;
 
   function findBestVideoElement(): HTMLVideoElement | null {
     const videos = Array.from(document.querySelectorAll('video'));
@@ -112,7 +149,7 @@ function initOverlayController(): void {
   }
 
   function ensureOverlayElements(): void {
-    if (hostEl && shadowRoot && boxEl) {
+    if (hostEl && shadowRoot && boxEl && captureRegionEl) {
       mountHostInAppropriateParent();
       return;
     }
@@ -195,10 +232,14 @@ function initOverlayController(): void {
           padding: 4px 8px;
           border-radius: 6px;
           cursor: pointer;
+          white-space: nowrap;
         }
         .cc-btn:hover {
           background: rgba(30, 41, 59, 0.96);
           color: #ffffff;
+        }
+        .cc-btn.hidden {
+          display: none;
         }
         .cc-primary {
           font-size: var(--cc-font-size, 20px);
@@ -225,7 +266,7 @@ function initOverlayController(): void {
           font-size: 11px;
           line-height: 1.25;
           color: #fcd34d;
-          opacity: 0.9;
+          opacity: 0.92;
         }
         .cc-note:empty {
           display: none;
@@ -261,9 +302,99 @@ function initOverlayController(): void {
           background: #ef4444;
           box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.25);
         }
+
+        /* Draggable & resizable dashed cyan Capture Region Editor */
+        .capture-region {
+          position: fixed;
+          border: 2px dashed rgba(34, 211, 238, 0.95);
+          background: rgba(34, 211, 238, 0.12);
+          box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.18), inset 0 0 0 1px rgba(255, 255, 255, 0.25);
+          border-radius: 6px;
+          pointer-events: auto;
+          cursor: move;
+          user-select: none;
+          touch-action: none;
+          box-sizing: border-box;
+        }
+        .capture-region.hidden {
+          display: none;
+        }
+        .capture-region-bar {
+          position: absolute;
+          top: -34px;
+          left: 0;
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          padding: 4px 8px;
+          border-radius: 8px;
+          background: rgba(15, 23, 42, 0.95);
+          border: 1px solid rgba(34, 211, 238, 0.55);
+          box-shadow: 0 4px 14px rgba(0, 0, 0, 0.42);
+          color: #e2e8f0;
+          font-size: 11px;
+          font-weight: 500;
+          white-space: nowrap;
+          cursor: default;
+        }
+        .capture-region-bar-btn {
+          appearance: none;
+          border: 1px solid rgba(148, 163, 184, 0.35);
+          background: rgba(30, 41, 59, 0.95);
+          color: #f1f5f9;
+          font-size: 11px;
+          font-weight: 600;
+          padding: 3px 8px;
+          border-radius: 5px;
+          cursor: pointer;
+        }
+        .capture-region-bar-btn:hover {
+          background: rgba(51, 65, 85, 0.98);
+        }
+        .capture-region-bar-btn.done {
+          background: #0891b2;
+          border-color: #22d3ee;
+          color: #ffffff;
+        }
+        .capture-region-bar-btn.done:hover {
+          background: #0e7490;
+        }
+        .capture-handle {
+          position: absolute;
+          width: 12px;
+          height: 12px;
+          background: #22d3ee;
+          border: 2px solid #0f172a;
+          border-radius: 999px;
+          box-sizing: border-box;
+        }
+        .capture-handle[data-dir="nw"] { top: -6px; left: -6px; cursor: nwse-resize; }
+        .capture-handle[data-dir="ne"] { top: -6px; right: -6px; cursor: nesw-resize; }
+        .capture-handle[data-dir="sw"] { bottom: -6px; left: -6px; cursor: nesw-resize; }
+        .capture-handle[data-dir="se"] { bottom: -6px; right: -6px; cursor: nwse-resize; }
+        .capture-handle[data-dir="n"] { top: -6px; left: calc(50% - 6px); cursor: ns-resize; }
+        .capture-handle[data-dir="s"] { bottom: -6px; left: calc(50% - 6px); cursor: ns-resize; }
+        .capture-handle[data-dir="w"] { left: -6px; top: calc(50% - 6px); cursor: ew-resize; }
+        .capture-handle[data-dir="e"] { right: -6px; top: calc(50% - 6px); cursor: ew-resize; }
       </style>
+      <div class="capture-region hidden" part="capture-region">
+        <div class="capture-region-bar">
+          <span>Capture Region — drag &amp; resize over subtitles</span>
+          <button type="button" class="capture-region-bar-btn" data-region-action="reset">Reset region</button>
+          <button type="button" class="capture-region-bar-btn done" data-region-action="done">Done</button>
+        </div>
+        <div class="capture-handle" data-dir="nw"></div>
+        <div class="capture-handle" data-dir="n"></div>
+        <div class="capture-handle" data-dir="ne"></div>
+        <div class="capture-handle" data-dir="e"></div>
+        <div class="capture-handle" data-dir="se"></div>
+        <div class="capture-handle" data-dir="s"></div>
+        <div class="capture-handle" data-dir="sw"></div>
+        <div class="capture-handle" data-dir="w"></div>
+      </div>
       <div class="cc-box hidden" part="box" title="Drag to reposition. Double-click to reset position.">
         <div class="cc-toolbar">
+          <button type="button" class="cc-btn" data-action="capture-region">Capture region</button>
           <button type="button" class="cc-btn" data-action="reset">Reset pos</button>
           <button type="button" class="cc-btn" data-action="hide">Hide</button>
         </div>
@@ -274,11 +405,13 @@ function initOverlayController(): void {
       </div>
     `;
 
+    captureRegionEl = shadowRoot.querySelector('.capture-region');
     boxEl = shadowRoot.querySelector('.cc-box');
     primaryEl = shadowRoot.querySelector('.cc-primary');
     secondaryEl = shadowRoot.querySelector('.cc-secondary');
     noteEl = shadowRoot.querySelector('.cc-note');
     statusPillEl = shadowRoot.querySelector('.cc-status-pill');
+    regionToolbarBtnEl = shadowRoot.querySelector('[data-action="capture-region"]');
 
     if (boxEl) {
       boxEl.style.setProperty('--cc-font-size', `${fontSize}px`);
@@ -286,8 +419,22 @@ function initOverlayController(): void {
       attachToolbarHandlers(boxEl);
     }
 
+    if (captureRegionEl) {
+      attachCaptureRegionHandlers(captureRegionEl);
+    }
+
+    updateToolbarVisibility();
     mountHostInAppropriateParent();
     startObservingLayout();
+  }
+
+  function updateToolbarVisibility(): void {
+    if (!regionToolbarBtnEl) return;
+    if (currentCaptionSource === 'native_cc' && !visionEnabled) {
+      regionToolbarBtnEl.classList.add('hidden');
+    } else {
+      regionToolbarBtnEl.classList.remove('hidden');
+    }
   }
 
   function attachToolbarHandlers(box: HTMLDivElement): void {
@@ -301,6 +448,9 @@ function initOverlayController(): void {
       } else if (action === 'hide') {
         event.stopPropagation();
         box.classList.add('hidden');
+      } else if (action === 'capture-region') {
+        event.stopPropagation();
+        setCaptureRegionEditing(!captureRegionEditing);
       }
     });
 
@@ -376,6 +526,181 @@ function initOverlayController(): void {
     box.addEventListener('pointercancel', endDrag);
   }
 
+  function getActiveVideoBounds(): DOMRect {
+    const video = findBestVideoElement();
+    if (video) {
+      return video.getBoundingClientRect();
+    }
+    return new DOMRect(0, 0, window.innerWidth, window.innerHeight);
+  }
+
+  function applyCaptureRegionPosition(): void {
+    if (!captureRegionEl) return;
+    if (!captureRegionEditing) {
+      captureRegionEl.classList.add('hidden');
+      return;
+    }
+
+    const vRect = getActiveVideoBounds();
+    const rect = computeRegionOverlayRect(vRect, captureRegion);
+    captureRegionEl.classList.remove('hidden');
+    captureRegionEl.style.left = `${rect.left}px`;
+    captureRegionEl.style.top = `${rect.top}px`;
+    captureRegionEl.style.width = `${rect.width}px`;
+    captureRegionEl.style.height = `${rect.height}px`;
+
+    // Keep the floating control bar inside the viewport if the box is near the top edge
+    const barEl = captureRegionEl.querySelector('.capture-region-bar') as HTMLDivElement | null;
+    if (barEl) {
+      barEl.style.top = rect.top < 42 ? '6px' : '-34px';
+    }
+  }
+
+  function persistCaptureRegion(): void {
+    chrome.runtime
+      .sendMessage({
+        type: 'CAPTURE_REGION_UPDATED',
+        region: captureRegion,
+      } satisfies RuntimeMessage)
+      .catch(() => {
+        // Background worker may be waking
+      });
+  }
+
+  function setCaptureRegionEditing(editing: boolean, nextRegion?: CaptureRegion): void {
+    if (nextRegion) {
+      captureRegion = clampCaptureRegion(nextRegion);
+    }
+    const wasEditing = captureRegionEditing;
+    captureRegionEditing = editing;
+    ensureOverlayElements();
+    applyCaptureRegionPosition();
+
+    if (wasEditing && !editing) {
+      persistCaptureRegion();
+      lastFrameSignature = null;
+      if (visionEnabled) {
+        // Trigger an immediate single frame capture (even when paused) for instant feedback
+        void captureAndSendVisionFrame(true);
+      }
+    }
+  }
+
+  function attachCaptureRegionHandlers(regionBox: HTMLDivElement): void {
+    let mode: 'move' | ResizeHandleDir | null = null;
+    let pointerId: number | null = null;
+    let startX = 0;
+    let startY = 0;
+    let startRegion: CaptureRegion = { ...captureRegion };
+    let videoBounds: DOMRect = new DOMRect(0, 0, 1, 1);
+
+    regionBox.addEventListener('click', (event) => {
+      const target = event.target as HTMLElement | null;
+      const action = target?.getAttribute('data-region-action');
+      if (action === 'done') {
+        event.stopPropagation();
+        setCaptureRegionEditing(false);
+      } else if (action === 'reset') {
+        event.stopPropagation();
+        captureRegion = { ...DEFAULT_CAPTURE_REGION };
+        applyCaptureRegionPosition();
+        persistCaptureRegion();
+      }
+    });
+
+    regionBox.addEventListener('pointerdown', (event) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest('.capture-region-bar')) {
+        return;
+      }
+      if (event.button !== 0) return;
+
+      event.preventDefault();
+      event.stopPropagation();
+
+      const handleDir = target?.getAttribute('data-dir') as ResizeHandleDir | null;
+      mode = handleDir ?? 'move';
+      pointerId = event.pointerId;
+      startX = event.clientX;
+      startY = event.clientY;
+      startRegion = { ...captureRegion };
+      videoBounds = getActiveVideoBounds();
+
+      try {
+        regionBox.setPointerCapture(event.pointerId);
+      } catch {
+        // Ignore capture failures
+      }
+    });
+
+    regionBox.addEventListener('pointermove', (event) => {
+      if (!mode || event.pointerId !== pointerId) return;
+      if (videoBounds.width <= 0 || videoBounds.height <= 0) return;
+
+      const dxNorm = (event.clientX - startX) / videoBounds.width;
+      const dyNorm = (event.clientY - startY) / videoBounds.height;
+
+      if (mode === 'move') {
+        captureRegion = clampCaptureRegion({
+          x: startRegion.x + dxNorm,
+          y: startRegion.y + dyNorm,
+          width: startRegion.width,
+          height: startRegion.height,
+        });
+      } else {
+        let left = startRegion.x;
+        let top = startRegion.y;
+        let right = startRegion.x + startRegion.width;
+        let bottom = startRegion.y + startRegion.height;
+
+        if (mode.includes('w')) {
+          left = Math.max(0, Math.min(right - MIN_CAPTURE_REGION_WIDTH, startRegion.x + dxNorm));
+        }
+        if (mode.includes('e')) {
+          right = Math.min(1, Math.max(left + MIN_CAPTURE_REGION_WIDTH, right + dxNorm));
+        }
+        if (mode.includes('n')) {
+          top = Math.max(0, Math.min(bottom - MIN_CAPTURE_REGION_HEIGHT, startRegion.y + dyNorm));
+        }
+        if (mode.includes('s')) {
+          bottom = Math.min(1, Math.max(top + MIN_CAPTURE_REGION_HEIGHT, bottom + dyNorm));
+        }
+
+        captureRegion = clampCaptureRegion({
+          x: left,
+          y: top,
+          width: right - left,
+          height: bottom - top,
+        });
+      }
+
+      applyCaptureRegionPosition();
+    });
+
+    const endGesture = (event: PointerEvent) => {
+      if (!mode || event.pointerId !== pointerId) return;
+      mode = null;
+      pointerId = null;
+      try {
+        regionBox.releasePointerCapture(event.pointerId);
+      } catch {
+        // Ignore release failures
+      }
+      persistCaptureRegion();
+    };
+
+    regionBox.addEventListener('pointerup', endGesture);
+    regionBox.addEventListener('pointercancel', endGesture);
+
+    window.addEventListener('keydown', (event) => {
+      if (!captureRegionEditing) return;
+      if (event.key === 'Escape' || event.key === 'Enter') {
+        event.preventDefault();
+        setCaptureRegionEditing(false);
+      }
+    });
+  }
+
   function applyBoxPosition(): void {
     if (!boxEl) return;
 
@@ -426,6 +751,7 @@ function initOverlayController(): void {
       positionRaf = null;
       mountHostInAppropriateParent();
       applyBoxPosition();
+      applyCaptureRegionPosition();
     });
   }
 
@@ -442,6 +768,222 @@ function initOverlayController(): void {
       customPosition = null;
       schedulePositionUpdate();
     });
+  }
+
+  // --- Video Frame Capture (Clean Color JPEG + Change Detection) ---
+
+  function ensureCanvas(
+    existing: HTMLCanvasElement | null,
+    width: number,
+    height: number,
+  ): HTMLCanvasElement {
+    const canvas = existing ?? document.createElement('canvas');
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
+    return canvas;
+  }
+
+  function loadImageFromDataUrl(dataUrl: string): Promise<HTMLImageElement> {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('Failed to decode visible tab capture'));
+      img.src = dataUrl;
+    });
+  }
+
+  async function captureRegionViaVisibleTab(
+    video: HTMLVideoElement,
+  ): Promise<{ canvas: HTMLCanvasElement; width: number; height: number } | null> {
+    const vRect = video.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const crop = computeViewportCropRect(
+      vRect,
+      captureRegion,
+      dpr,
+      window.innerWidth,
+      window.innerHeight,
+    );
+    if (!crop) return null;
+
+    // Temporarily hide BOTH the caption overlay box and the capture region box
+    // so Vision API never reads our own overlay captions or dashed border back.
+    const hidCaptionBox = Boolean(boxEl && !boxEl.classList.contains('hidden'));
+    const hidRegionBox = Boolean(
+      captureRegionEl && !captureRegionEl.classList.contains('hidden'),
+    );
+
+    if (hidCaptionBox && boxEl) {
+      boxEl.style.visibility = 'hidden';
+    }
+    if (hidRegionBox && captureRegionEl) {
+      captureRegionEl.style.visibility = 'hidden';
+    }
+    if (hidCaptionBox || hidRegionBox) {
+      await new Promise<void>((r) => window.requestAnimationFrame(() => r()));
+    }
+
+    let response: { ok?: boolean; dataUrl?: string } | undefined;
+    try {
+      response = (await chrome.runtime.sendMessage({
+        type: 'CAPTURE_VISIBLE_TAB_REQUEST',
+      } satisfies RuntimeMessage)) as { ok?: boolean; dataUrl?: string } | undefined;
+    } finally {
+      if (hidCaptionBox && boxEl) {
+        boxEl.style.visibility = '';
+      }
+      if (hidRegionBox && captureRegionEl) {
+        captureRegionEl.style.visibility = '';
+      }
+    }
+
+    if (!response?.ok || !response.dataUrl) {
+      return null;
+    }
+
+    const img = await loadImageFromDataUrl(response.dataUrl);
+    const safeSx = Math.min(img.width - 1, Math.max(0, crop.sx));
+    const safeSy = Math.min(img.height - 1, Math.max(0, crop.sy));
+    const safeSw = Math.min(img.width - safeSx, Math.max(1, crop.sw));
+    const safeSh = Math.min(img.height - safeSy, Math.max(1, crop.sh));
+
+    const scaled = computeScaledDimensions(safeSw, safeSh, VISION_MAX_IMAGE_WIDTH);
+    frameCanvas = ensureCanvas(frameCanvas, scaled.width, scaled.height);
+    const ctx = frameCanvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, safeSx, safeSy, safeSw, safeSh, 0, 0, scaled.width, scaled.height);
+    return { canvas: frameCanvas, width: scaled.width, height: scaled.height };
+  }
+
+  async function captureColorSubtitleRegion(
+    video: HTMLVideoElement,
+  ): Promise<{ canvas: HTMLCanvasElement; width: number; height: number } | null> {
+    const videoKey = video.currentSrc || video.src || '__inline__';
+    const canTryDirectDraw =
+      taintedVideoSrc !== videoKey && video.videoWidth > 0 && video.videoHeight > 0;
+
+    if (canTryDirectDraw) {
+      const crop = computeVideoCropRect(video.videoWidth, video.videoHeight, captureRegion);
+      const scaled = computeScaledDimensions(crop.sw, crop.sh, VISION_MAX_IMAGE_WIDTH);
+      frameCanvas = ensureCanvas(frameCanvas, scaled.width, scaled.height);
+      const ctx = frameCanvas.getContext('2d', { willReadFrequently: true });
+      if (ctx) {
+        try {
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(
+            video,
+            crop.sx,
+            crop.sy,
+            crop.sw,
+            crop.sh,
+            0,
+            0,
+            scaled.width,
+            scaled.height,
+          );
+          // Probe pixel read to detect cross-origin canvas taint immediately
+          ctx.getImageData(0, 0, 1, 1);
+          return { canvas: frameCanvas, width: scaled.width, height: scaled.height };
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'SecurityError') {
+            taintedVideoSrc = videoKey;
+          } else {
+            return null;
+          }
+        }
+      }
+    }
+
+    return captureRegionViaVisibleTab(video);
+  }
+
+  async function captureAndSendVisionFrame(forceCapture = false): Promise<void> {
+    if (!visionEnabled || captureRegionEditing) return;
+
+    if (visionInFlight) {
+      visionPendingCoalesce = true;
+      return;
+    }
+
+    const video = findBestVideoElement();
+    if (!video || video.readyState < 2) return;
+    if (!forceCapture && (video.paused || video.ended)) return;
+
+    visionInFlight = true;
+    visionPendingCoalesce = false;
+    try {
+      const captured = await captureColorSubtitleRegion(video);
+      if (!captured || !visionEnabled) return;
+
+      const ctx = captured.canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return;
+
+      const imageData = ctx.getImageData(0, 0, captured.width, captured.height);
+      const sig = computeGrayscaleSignature(imageData.data, captured.width, captured.height);
+
+      if (!forceCapture && !hasFrameChanged(lastFrameSignature, sig)) {
+        return;
+      }
+      lastFrameSignature = sig;
+
+      const imageDataUrl = captured.canvas.toDataURL('image/jpeg', VISION_JPEG_QUALITY);
+      await chrome.runtime.sendMessage({
+        type: 'VISION_FRAME_REQUEST',
+        imageDataUrl,
+      } satisfies RuntimeMessage);
+    } catch {
+      // Ignore transient capture or messaging errors
+    } finally {
+      visionInFlight = false;
+      if (visionPendingCoalesce && visionEnabled && !captureRegionEditing) {
+        visionPendingCoalesce = false;
+        if (visionCoalesceTimerId !== null) {
+          window.clearTimeout(visionCoalesceTimerId);
+        }
+        visionCoalesceTimerId = window.setTimeout(() => {
+          visionCoalesceTimerId = null;
+          void captureAndSendVisionFrame(false);
+        }, COALESCE_RETRY_DELAY_MS);
+      }
+    }
+  }
+
+  function startVisionLoop(): void {
+    lastFrameSignature = null;
+    if (visionEnabled) {
+      // Re-trigger immediate capture after settings refresh (e.g. API key added)
+      void captureAndSendVisionFrame(true);
+      return;
+    }
+
+    visionEnabled = true;
+    updateToolbarVisibility();
+
+    // Attempt an immediate capture right away, then sample every ~1000ms while playing
+    void captureAndSendVisionFrame(true);
+    visionIntervalId = window.setInterval(() => {
+      void captureAndSendVisionFrame(false);
+    }, VISION_SAMPLE_INTERVAL_MS);
+  }
+
+  function stopVisionLoop(): void {
+    visionEnabled = false;
+    visionInFlight = false;
+    visionPendingCoalesce = false;
+    lastFrameSignature = null;
+    if (visionIntervalId !== null) {
+      window.clearInterval(visionIntervalId);
+      visionIntervalId = null;
+    }
+    if (visionCoalesceTimerId !== null) {
+      window.clearTimeout(visionCoalesceTimerId);
+      visionCoalesceTimerId = null;
+    }
+    updateToolbarVisibility();
   }
 
   // --- Original CC detection & monitoring ---
@@ -524,7 +1066,6 @@ function initOverlayController(): void {
       return null;
     }
 
-    // Avoid detaching/re-toggling when the exact same track is already bound and readable
     if (best === ccActiveTrack && best.mode !== 'disabled') {
       return best;
     }
@@ -536,7 +1077,6 @@ function initOverlayController(): void {
       modifiedTrackModes.set(best, 'disabled');
       isUpdatingTrackMode = true;
       try {
-        // Switching to 'hidden' loads WebVTT cues and fires cuechange without rendering duplicate native captions
         best.mode = 'hidden';
       } catch {
         modifiedTrackModes.delete(best);
@@ -619,7 +1159,6 @@ function initOverlayController(): void {
       }
     }
 
-    // Prefer active HTML5 TextTrack cues when present; otherwise inspect player caption DOM overlays
     if (ccActiveTrack) {
       const cueText = extractActiveCuesText(ccActiveTrack);
       if (cueText) {
@@ -646,11 +1185,29 @@ function initOverlayController(): void {
     }, DOM_OBSERVER_DEBOUNCE_MS);
   }
 
-  function startOriginalCcMonitor(sourceLanguage: string): OriginalCcProbeResult {
+  function startOriginalCcMonitor(
+    sourceLanguage: string,
+    captionSource: CaptionSource,
+    initialRegion: CaptureRegion,
+  ): OriginalCcProbeResult {
     stopOriginalCcMonitor();
+    stopVisionLoop();
+
+    currentCaptionSource = captionSource;
+    captureRegion = clampCaptureRegion(initialRegion);
+    preferredSourceLanguage = sourceLanguage || 'auto';
+    updateToolbarVisibility();
+
+    if (captionSource === 'video_vision') {
+      return {
+        hasTrack: false,
+        hasLoadedCues: false,
+        hasDomCaption: false,
+        detail: 'video_vision_forced',
+      };
+    }
 
     ccMonitoring = true;
-    preferredSourceLanguage = sourceLanguage || 'auto';
     ccDeduplicator.reset();
     ccHadAvailableSource = false;
 
@@ -700,6 +1257,7 @@ function initOverlayController(): void {
 
   function updateCcSourceLanguage(sourceLanguage: string): void {
     preferredSourceLanguage = sourceLanguage || 'auto';
+    lastFrameSignature = null;
     if (!ccMonitoring) return;
 
     const video = findBestVideoElement() ?? ccObservedVideo;
@@ -742,15 +1300,18 @@ function initOverlayController(): void {
     ensureOverlayElements();
     if (!boxEl || !statusPillEl || !primaryEl || !secondaryEl || !noteEl) return;
 
-    // Show status pill inside the overlay while waiting for native captions or before the first caption arrives
-    if (!hasCaption || status.phase === 'waiting' || status.phase === 'error') {
+    const forcePill = !hasCaption || status.phase === 'waiting' || status.phase === 'error';
+
+    if (forcePill) {
       boxEl.classList.remove('hidden', 'stale');
       statusPillEl.classList.remove('hidden');
       const dotEl = statusPillEl.querySelector('.cc-dot');
       if (dotEl) {
         dotEl.className =
-          status.phase === 'listening'
-            ? 'cc-dot dot-live'
+          status.phase === 'listening' || status.phase === 'vision_active'
+            ? status.warning
+              ? 'cc-dot dot-waiting'
+              : 'cc-dot dot-live'
             : status.phase === 'waiting'
               ? 'cc-dot dot-waiting'
               : status.phase === 'error'
@@ -764,9 +1325,15 @@ function initOverlayController(): void {
       if (!hasCaption || status.phase === 'waiting') {
         primaryEl.textContent = '';
         secondaryEl.textContent = '';
-        noteEl.textContent = '';
+        noteEl.textContent = status.warning ?? '';
       }
       schedulePositionUpdate();
+      return;
+    }
+
+    // Keep displaying the active caption while surfacing non-crashing warnings underneath
+    if (status.phase === 'vision_active') {
+      noteEl.textContent = status.warning ?? '';
     }
   }
 
@@ -806,7 +1373,10 @@ function initOverlayController(): void {
   function hideAndReset(): void {
     isActive = false;
     hasCaption = false;
+    captureRegionEditing = false;
+    taintedVideoSrc = null;
     stopOriginalCcMonitor();
+    stopVisionLoop();
     if (staleTimer !== null) {
       window.clearTimeout(staleTimer);
       staleTimer = null;
@@ -814,6 +1384,9 @@ function initOverlayController(): void {
     if (boxEl) {
       boxEl.classList.add('hidden');
       boxEl.classList.remove('stale');
+    }
+    if (captureRegionEl) {
+      captureRegionEl.classList.add('hidden');
     }
     if (primaryEl) primaryEl.textContent = '';
     if (secondaryEl) secondaryEl.textContent = '';
@@ -830,13 +1403,31 @@ function initOverlayController(): void {
         return false;
 
       case 'CONTENT_START_CC_MONITOR': {
-        const probe = startOriginalCcMonitor(message.sourceLanguage);
+        const probe = startOriginalCcMonitor(
+          message.sourceLanguage,
+          message.captionSource,
+          message.captureRegion,
+        );
         sendResponse({ ok: true, probe });
         return false;
       }
 
       case 'CONTENT_UPDATE_SOURCE_LANGUAGE':
         updateCcSourceLanguage(message.sourceLanguage);
+        sendResponse({ ok: true });
+        return false;
+
+      case 'CONTENT_SET_VISION_ACTIVE':
+        if (message.enabled) {
+          startVisionLoop();
+        } else {
+          stopVisionLoop();
+        }
+        sendResponse({ ok: true });
+        return false;
+
+      case 'CONTENT_SET_CAPTURE_REGION_EDIT':
+        setCaptureRegionEditing(message.editing, message.region);
         sendResponse({ ok: true });
         return false;
 

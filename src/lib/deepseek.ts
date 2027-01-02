@@ -1,10 +1,11 @@
-import type { CaptionMode } from '../types/protocol';
+import type { CaptionMode, ExtensionSettings } from '../types/protocol';
 import {
   DEEPSEEK_API_URL,
   DEEPSEEK_MODEL,
   getLanguagePromptName,
   getSourceLanguagePromptName,
 } from './constants';
+import { hasUsableVisionConfig, isLocalVisionEndpoint } from './vision';
 
 export interface DeepSeekProcessInput {
   rawText: string;
@@ -16,6 +17,9 @@ export interface DeepSeekProcessInput {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   endpoint?: string;
+  model?: string;
+  providerLabel?: string;
+  allowEmptyKey?: boolean;
 }
 
 export interface DeepSeekProcessResult {
@@ -23,6 +27,14 @@ export interface DeepSeekProcessResult {
   translated: string;
   isFallback: boolean;
   note?: string;
+}
+
+export interface ResolvedTextTranslator {
+  apiKey: string;
+  endpoint: string;
+  model: string;
+  providerLabel: string;
+  allowEmptyKey: boolean;
 }
 
 interface DeepSeekChatCompletionResponse {
@@ -33,6 +45,49 @@ interface DeepSeekChatCompletionResponse {
   }>;
   error?: {
     message?: string;
+  };
+}
+
+/**
+ * Picks DeepSeek when a DeepSeek API key is configured; otherwise falls back to
+ * the configured Vision API endpoint (text-only chat completion) so users only need
+ * a single API key if they prefer.
+ */
+export function resolveNativeCcTranslator(
+  settings: Pick<
+    ExtensionSettings,
+    'deepseekApiKey' | 'visionApiKey' | 'visionEndpoint' | 'visionModel'
+  >,
+): ResolvedTextTranslator {
+  const deepseekKey = settings.deepseekApiKey.trim();
+  if (deepseekKey) {
+    return {
+      apiKey: deepseekKey,
+      endpoint: DEEPSEEK_API_URL,
+      model: DEEPSEEK_MODEL,
+      providerLabel: 'DeepSeek',
+      allowEmptyKey: false,
+    };
+  }
+
+  const visionCheck = hasUsableVisionConfig(settings);
+  if (visionCheck.ok) {
+    const endpoint = settings.visionEndpoint.trim();
+    return {
+      apiKey: settings.visionApiKey.trim(),
+      endpoint,
+      model: settings.visionModel.trim(),
+      providerLabel: 'Vision API',
+      allowEmptyKey: isLocalVisionEndpoint(endpoint),
+    };
+  }
+
+  return {
+    apiKey: '',
+    endpoint: DEEPSEEK_API_URL,
+    model: DEEPSEEK_MODEL,
+    providerLabel: 'DeepSeek',
+    allowEmptyKey: false,
   };
 }
 
@@ -116,7 +171,7 @@ function stripCodeFences(content: string): string {
 }
 
 /**
- * Parses DeepSeek's JSON content resiliently, tolerating markdown fences,
+ * Parses Chat Completions JSON content resiliently, tolerating markdown fences,
  * alternate key names, or plain text fallback responses.
  */
 export function parseDeepSeekContent(
@@ -144,7 +199,6 @@ export function parseDeepSeekContent(
 
   let parsed = tryParseJson(stripped);
   if (!parsed) {
-    // Attempt extracting the first JSON object substring if wrapped in prose.
     const start = stripped.indexOf('{');
     const end = stripped.lastIndexOf('}');
     if (start !== -1 && end > start) {
@@ -204,10 +258,16 @@ function readStringField(obj: Record<string, unknown>, keys: string[]): string {
   return '';
 }
 
+function shouldRetryWithoutResponseFormat(status: number, detail: string): boolean {
+  if (status !== 400) return false;
+  const lower = detail.toLowerCase();
+  return lower.includes('response_format') || lower.includes('json_object');
+}
+
 /**
- * Calls DeepSeek Chat Completions to clean up and/or translate a native caption.
- * Always degrades gracefully to the original caption text with a subtle status note
- * when the API key is missing or when any network/API error occurs.
+ * Calls DeepSeek (or a configured OpenAI-compatible Vision API text fallback) to clean up
+ * and/or translate a native caption. Always degrades gracefully to the original caption text
+ * with a subtle status note when no API key is configured or when any network/API error occurs.
  */
 export async function processCaptionWithDeepSeek(
   input: DeepSeekProcessInput,
@@ -217,67 +277,106 @@ export async function processCaptionWithDeepSeek(
     return { cleanedOriginal: '', translated: '', isFallback: false };
   }
 
+  const providerLabel = input.providerLabel ?? 'DeepSeek';
   const apiKey = input.apiKey.trim();
-  if (!apiKey) {
+  if (!apiKey && !input.allowEmptyKey) {
     return {
       cleanedOriginal: raw,
       translated: '',
       isFallback: true,
-      note: 'Native CC (no DeepSeek API key)',
+      note: `Native CC (no ${providerLabel} API key)`,
     };
   }
 
   const fetchFn = input.fetchImpl ?? fetch;
   const timeoutMs = input.timeoutMs ?? 12_000;
   const endpoint = input.endpoint ?? DEEPSEEK_API_URL;
+  const model = input.model ?? DEEPSEEK_MODEL;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-  try {
-    const response = await fetchFn(endpoint, {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+
+  const messages = [
+    {
+      role: 'system',
+      content: buildDeepSeekSystemPrompt(
+        input.mode,
+        input.targetLanguage,
+        input.sourceLanguage,
+      ),
+    },
+    {
+      role: 'user',
+      content: buildDeepSeekUserPrompt(raw, input.recentContext),
+    },
+  ];
+
+  const sendRequest = (includeResponseFormat: boolean) => {
+    const body: Record<string, unknown> = {
+      model,
+      temperature: 0.2,
+      messages,
+    };
+    if (includeResponseFormat) {
+      body.response_format = { type: 'json_object' };
+    }
+    return fetchFn(endpoint, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: DEEPSEEK_MODEL,
-        temperature: 0.2,
-        response_format: { type: 'json_object' },
-        messages: [
-          {
-            role: 'system',
-            content: buildDeepSeekSystemPrompt(
-              input.mode,
-              input.targetLanguage,
-              input.sourceLanguage,
-            ),
-          },
-          {
-            role: 'user',
-            content: buildDeepSeekUserPrompt(raw, input.recentContext),
-          },
-        ],
-      }),
+      headers,
+      body: JSON.stringify(body),
       signal: controller.signal,
     });
+  };
+
+  try {
+    let response = await sendRequest(true);
 
     if (!response.ok) {
       let detail = `HTTP ${response.status}`;
+      let rawErrText = '';
       try {
-        const errBody = (await response.json()) as DeepSeekChatCompletionResponse;
+        rawErrText = await response.text();
+        const errBody = JSON.parse(rawErrText) as DeepSeekChatCompletionResponse;
         if (errBody?.error?.message) {
           detail = `${response.status}: ${errBody.error.message}`;
         }
       } catch {
         // Ignore non-JSON error body
       }
-      return {
-        cleanedOriginal: raw,
-        translated: '',
-        isFallback: true,
-        note: `Native CC (DeepSeek ${detail})`,
-      };
+
+      if (shouldRetryWithoutResponseFormat(response.status, `${detail} ${rawErrText}`)) {
+        response = await sendRequest(false);
+        if (!response.ok) {
+          let retryDetail = `HTTP ${response.status}`;
+          try {
+            const retryErr = (await response.json()) as DeepSeekChatCompletionResponse;
+            if (retryErr?.error?.message) {
+              retryDetail = `${response.status}: ${retryErr.error.message}`;
+            }
+          } catch {
+            // Ignore
+          }
+          return {
+            cleanedOriginal: raw,
+            translated: '',
+            isFallback: true,
+            note: `Native CC (${providerLabel} ${retryDetail})`,
+          };
+        }
+      } else {
+        return {
+          cleanedOriginal: raw,
+          translated: '',
+          isFallback: true,
+          note: `Native CC (${providerLabel} ${detail})`,
+        };
+      }
     }
 
     const data = (await response.json()) as DeepSeekChatCompletionResponse;
@@ -287,7 +386,7 @@ export async function processCaptionWithDeepSeek(
         cleanedOriginal: raw,
         translated: '',
         isFallback: true,
-        note: 'Native CC (empty DeepSeek response)',
+        note: `Native CC (empty ${providerLabel} response)`,
       };
     }
 
@@ -308,7 +407,7 @@ export async function processCaptionWithDeepSeek(
       cleanedOriginal: raw,
       translated: '',
       isFallback: true,
-      note: `Native CC (DeepSeek ${reason})`,
+      note: `Native CC (${providerLabel} ${reason})`,
     };
   } finally {
     clearTimeout(timer);
