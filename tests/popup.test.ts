@@ -90,10 +90,6 @@ function createMockPopupDocument() {
     ['saveVisionKeyBtn', new MockElement('button', 'saveVisionKeyBtn')],
     ['visionModelInput', new MockElement('input', 'visionModelInput')],
     ['visionEndpointInput', new MockElement('input', 'visionEndpointInput')],
-    ['apiKeyInput', new MockElement('input', 'apiKeyInput')],
-    ['apiKeySaved', new MockElement('span', 'apiKeySaved')],
-    ['toggleKeyVisibility', new MockElement('button', 'toggleKeyVisibility')],
-    ['saveKeyBtn', new MockElement('button', 'saveKeyBtn')],
     ['modeSelect', new MockElement('select', 'modeSelect')],
     ['sourceLanguageSelect', new MockElement('select', 'sourceLanguageSelect')],
     ['languageSelect', new MockElement('select', 'languageSelect')],
@@ -178,14 +174,14 @@ function createMockChrome(options?: {
   return { chromeMock, store, local, sentMessages };
 }
 
-describe('popup Vision API settings, language selection & initialization resilience', () => {
+describe('popup unified API settings, language selection & initialization resilience', () => {
   const originalChrome = (globalThis as { chrome?: unknown }).chrome;
 
   afterEach(() => {
     (globalThis as { chrome?: unknown }).chrome = originalChrome;
   });
 
-  it('renders full-width controls in popup.html without 2-column grid crowding', () => {
+  it('renders unified API section without redundant DeepSeek API Key field or 2-column grid crowding', () => {
     const html = readFileSync(resolve(process.cwd(), 'popup.html'), 'utf8');
     expect(html).toContain('id="captionSourceSelect"');
     expect(html).toContain('id="visionProviderSelect"');
@@ -195,10 +191,11 @@ describe('popup Vision API settings, language selection & initialization resilie
     expect(html).toContain('id="adjustRegionBtn"');
     expect(html).toContain('id="sourceLanguageSelect"');
     expect(html).toContain('id="languageSelect"');
+    expect(html).not.toContain('id="apiKeyInput"');
     expect(html).not.toContain('field-grid');
   });
 
-  it('populates presets, auto-fills model & endpoint on provider switch, and persists across reload', async () => {
+  it('defaults to DeepSeek (deepseek-flash), auto-fills model & endpoint on preset switch, and persists across reload', async () => {
     const { chromeMock, sentMessages } = createMockChrome();
     (globalThis as { chrome?: unknown }).chrome = chromeMock;
 
@@ -214,6 +211,9 @@ describe('popup Vision API settings, language selection & initialization resilie
     const tgtLangSelect = first.elements.get('languageSelect')!;
 
     expect(providerSelect.options).toHaveLength(VISION_PROVIDERS.length);
+    expect(providerSelect.value).toBe('deepseek');
+    expect(visionModelInput.value).toBe('deepseek-flash');
+    expect(visionEndpointInput.value).toBe('https://api.deepseek.com/chat/completions');
     expect(sourceSelect.options).toHaveLength(CAPTION_SOURCES.length);
     expect(srcLangSelect.options).toHaveLength(SOURCE_LANGUAGES.length);
     expect(tgtLangSelect.options).toHaveLength(TARGET_LANGUAGES.length);

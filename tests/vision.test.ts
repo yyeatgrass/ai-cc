@@ -17,9 +17,10 @@ import {
 } from '../src/lib/vision';
 
 describe('Vision API provider presets & config checks', () => {
-  it('provides all expected OpenAI-compatible provider presets', () => {
+  it('provides all expected OpenAI-compatible provider presets with DeepSeek first', () => {
     const ids = VISION_PROVIDERS.map((p) => p.id);
     expect(ids).toEqual([
+      'deepseek',
       'openai',
       'gemini',
       'openrouter',
@@ -27,6 +28,10 @@ describe('Vision API provider presets & config checks', () => {
       'siliconflow',
       'custom',
     ]);
+    expect(getVisionProviderPreset('deepseek').endpoint).toBe(
+      'https://api.deepseek.com/chat/completions',
+    );
+    expect(getVisionProviderPreset('deepseek').defaultModel).toBe('deepseek-flash');
     expect(getVisionProviderPreset('openai').endpoint).toBe(
       'https://api.openai.com/v1/chat/completions',
     );

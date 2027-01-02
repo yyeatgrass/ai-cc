@@ -5,6 +5,7 @@ export type CaptionSource = 'auto' | 'native_cc' | 'video_vision';
 export type CaptionInputSource = 'native_cc' | 'video_vision';
 
 export type VisionProviderId =
+  | 'deepseek'
   | 'openai'
   | 'gemini'
   | 'openrouter'
@@ -23,7 +24,6 @@ export interface CaptureRegion {
 }
 
 export interface ExtensionSettings {
-  deepseekApiKey: string;
   visionProvider: VisionProviderId;
   visionApiKey: string;
   visionEndpoint: string;

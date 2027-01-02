@@ -4,6 +4,7 @@ import {
   DEEPSEEK_MODEL,
   getLanguagePromptName,
   getSourceLanguagePromptName,
+  getVisionProviderPreset,
 } from './constants';
 import { hasUsableVisionConfig, isLocalVisionEndpoint } from './vision';
 
@@ -49,26 +50,18 @@ interface DeepSeekChatCompletionResponse {
 }
 
 /**
- * Picks DeepSeek when a DeepSeek API key is configured; otherwise falls back to
- * the configured Vision API endpoint (text-only chat completion) so users only need
- * a single API key if they prefer.
+ * Resolves the unified configured API provider for Native CC text-only translation.
  */
 export function resolveNativeCcTranslator(
   settings: Pick<
     ExtensionSettings,
-    'deepseekApiKey' | 'visionApiKey' | 'visionEndpoint' | 'visionModel'
+    'visionProvider' | 'visionApiKey' | 'visionEndpoint' | 'visionModel'
   >,
 ): ResolvedTextTranslator {
-  const deepseekKey = settings.deepseekApiKey.trim();
-  if (deepseekKey) {
-    return {
-      apiKey: deepseekKey,
-      endpoint: DEEPSEEK_API_URL,
-      model: DEEPSEEK_MODEL,
-      providerLabel: 'DeepSeek',
-      allowEmptyKey: false,
-    };
-  }
+  const presetLabel =
+    settings.visionProvider === 'custom'
+      ? 'API'
+      : getVisionProviderPreset(settings.visionProvider).label;
 
   const visionCheck = hasUsableVisionConfig(settings);
   if (visionCheck.ok) {
@@ -77,16 +70,16 @@ export function resolveNativeCcTranslator(
       apiKey: settings.visionApiKey.trim(),
       endpoint,
       model: settings.visionModel.trim(),
-      providerLabel: 'Vision API',
+      providerLabel: presetLabel,
       allowEmptyKey: isLocalVisionEndpoint(endpoint),
     };
   }
 
   return {
     apiKey: '',
-    endpoint: DEEPSEEK_API_URL,
-    model: DEEPSEEK_MODEL,
-    providerLabel: 'DeepSeek',
+    endpoint: settings.visionEndpoint.trim() || DEEPSEEK_API_URL,
+    model: settings.visionModel.trim() || DEEPSEEK_MODEL,
+    providerLabel: presetLabel,
     allowEmptyKey: false,
   };
 }

@@ -58,10 +58,10 @@
           <select id="captionSourceSelect"></select>
         </div>
 
-        <section class="section-card" aria-label="Vision API settings">
+        <section class="section-card" aria-label="API settings">
           <div class="section-header">
-            <span class="section-title">Vision API</span>
-            <span class="section-badge">Burned-in Text</span>
+            <span class="section-title">Vision &amp; Translation API</span>
+            <span class="section-badge">One Key</span>
           </div>
 
           <div class="field">
@@ -71,7 +71,7 @@
 
           <div class="field">
             <div class="field-header">
-              <label for="visionApiKeyInput">Vision API Key</label>
+              <label for="visionApiKeyInput">API Key</label>
               <span id="visionApiKeySaved" class="saved-hint hidden">Saved</span>
             </div>
             <div class="key-row">
@@ -86,7 +86,7 @@
                 id="toggleVisionKeyVisibility"
                 type="button"
                 class="icon-btn"
-                title="Show or hide Vision API key"
+                title="Show or hide API key"
               >
                 Show
               </button>
@@ -94,7 +94,7 @@
                 id="saveVisionKeyBtn"
                 type="button"
                 class="icon-btn icon-btn-accent"
-                title="Save Vision API key"
+                title="Save API key"
               >
                 Save
               </button>
@@ -106,7 +106,7 @@
             <input
               id="visionModelInput"
               type="text"
-              placeholder="gpt-4o-mini"
+              placeholder="deepseek-flash"
               spellcheck="false"
               autocomplete="off"
             />
@@ -117,40 +117,15 @@
             <input
               id="visionEndpointInput"
               type="text"
-              placeholder="https://api.openai.com/v1/chat/completions"
+              placeholder="https://api.deepseek.com/chat/completions"
               spellcheck="false"
               autocomplete="off"
             />
             <p class="field-hint">
-              OpenAI-compatible multimodal endpoint (also supports local Ollama/vLLM without a key).
+              Used for both burned-in video subtitles and Native CC (also supports local Ollama/vLLM without a key).
             </p>
           </div>
         </section>
-
-        <div class="field">
-          <div class="field-header">
-            <label for="apiKeyInput">DeepSeek API Key (Optional)</label>
-            <span id="apiKeySaved" class="saved-hint hidden">Saved</span>
-          </div>
-          <div class="key-row">
-            <input
-              id="apiKeyInput"
-              type="password"
-              placeholder="sk-..."
-              spellcheck="false"
-              autocomplete="off"
-            />
-            <button id="toggleKeyVisibility" type="button" class="icon-btn" title="Show or hide key">
-              Show
-            </button>
-            <button id="saveKeyBtn" type="button" class="icon-btn icon-btn-accent" title="Save API key">
-              Save
-            </button>
-          </div>
-          <p class="field-hint">
-            Preferred for Native CC translation. If blank, Native CC falls back to your Vision API.
-          </p>
-        </div>
 
         <div class="field">
           <label for="modeSelect">Caption Mode</label>

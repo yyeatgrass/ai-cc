@@ -48,10 +48,12 @@ function getStorageState(storageArea: object): StorageState {
   return state;
 }
 
+type LegacyRawSettings = Partial<ExtensionSettings> & { deepseekApiKey?: string };
+
 export function sanitizeSettings(
-  raw: Partial<ExtensionSettings> | undefined,
-  authoritativeDeepSeekApiKey?: string,
+  raw: LegacyRawSettings | undefined,
   authoritativeVisionApiKey?: string,
+  legacyDeepSeekApiKey?: string,
 ): ExtensionSettings {
   const fontSize =
     typeof raw?.fontSize === 'number' && Number.isFinite(raw.fontSize)
@@ -105,22 +107,19 @@ export function sanitizeSettings(
       ? raw.targetLanguage.trim()
       : DEFAULT_SETTINGS.targetLanguage;
 
-  const deepseekApiKey =
-    typeof authoritativeDeepSeekApiKey === 'string'
-      ? authoritativeDeepSeekApiKey.trim()
-      : typeof raw?.deepseekApiKey === 'string'
-        ? raw.deepseekApiKey.trim()
-        : '';
-
-  const visionApiKey =
-    typeof authoritativeVisionApiKey === 'string'
-      ? authoritativeVisionApiKey.trim()
-      : typeof raw?.visionApiKey === 'string'
-        ? raw.visionApiKey.trim()
-        : '';
+  // Prefer authoritative unified visionApiKey; automatically fall back to legacy DeepSeek key on upgrade.
+  let visionApiKey = '';
+  if (typeof authoritativeVisionApiKey === 'string') {
+    visionApiKey = authoritativeVisionApiKey.trim();
+  } else if (typeof raw?.visionApiKey === 'string' && raw.visionApiKey.trim().length > 0) {
+    visionApiKey = raw.visionApiKey.trim();
+  } else if (typeof legacyDeepSeekApiKey === 'string' && legacyDeepSeekApiKey.trim().length > 0) {
+    visionApiKey = legacyDeepSeekApiKey.trim();
+  } else if (typeof raw?.deepseekApiKey === 'string' && raw.deepseekApiKey.trim().length > 0) {
+    visionApiKey = raw.deepseekApiKey.trim();
+  }
 
   return {
-    deepseekApiKey,
     visionProvider,
     visionApiKey,
     visionEndpoint,
@@ -138,19 +137,19 @@ export async function loadSettings(): Promise<ExtensionSettings> {
   const state = getStorageState(storageArea);
   const result = await storageArea.get([
     STORAGE_KEY,
-    API_KEY_STORAGE_KEY,
     VISION_API_KEY_STORAGE_KEY,
+    API_KEY_STORAGE_KEY,
   ]);
-  const rawSettings = result[STORAGE_KEY] as Partial<ExtensionSettings> | undefined;
-  const storedDeepSeekKey =
-    typeof result[API_KEY_STORAGE_KEY] === 'string'
-      ? (result[API_KEY_STORAGE_KEY] as string)
-      : undefined;
+  const rawSettings = result[STORAGE_KEY] as LegacyRawSettings | undefined;
   const storedVisionKey =
     typeof result[VISION_API_KEY_STORAGE_KEY] === 'string'
       ? (result[VISION_API_KEY_STORAGE_KEY] as string)
       : undefined;
-  const settings = sanitizeSettings(rawSettings, storedDeepSeekKey, storedVisionKey);
+  const storedLegacyDeepSeekKey =
+    typeof result[API_KEY_STORAGE_KEY] === 'string'
+      ? (result[API_KEY_STORAGE_KEY] as string)
+      : undefined;
+  const settings = sanitizeSettings(rawSettings, storedVisionKey, storedLegacyDeepSeekKey);
   if (state.pendingColdWrites === 0) {
     state.cachedSettings = settings;
   }
@@ -175,8 +174,8 @@ export function saveSettings(
 
     const immediateWrite = storageArea.set({
       [STORAGE_KEY]: next,
-      [API_KEY_STORAGE_KEY]: next.deepseekApiKey,
       [VISION_API_KEY_STORAGE_KEY]: next.visionApiKey,
+      [API_KEY_STORAGE_KEY]: '',
     });
 
     const task = state.writeQueue
@@ -197,16 +196,12 @@ export function saveSettings(
   }
 
   // Cold-write path: serialize read-modify-write so concurrent initial edits never clobber one another.
-  const immediateKeyPatch: Record<string, string> = {};
-  if (typeof partial.deepseekApiKey === 'string') {
-    immediateKeyPatch[API_KEY_STORAGE_KEY] = partial.deepseekApiKey.trim();
-  }
-  if (typeof partial.visionApiKey === 'string') {
-    immediateKeyPatch[VISION_API_KEY_STORAGE_KEY] = partial.visionApiKey.trim();
-  }
   const immediateKeyWrite =
-    Object.keys(immediateKeyPatch).length > 0
-      ? storageArea.set(immediateKeyPatch)
+    typeof partial.visionApiKey === 'string'
+      ? storageArea.set({
+          [VISION_API_KEY_STORAGE_KEY]: partial.visionApiKey.trim(),
+          [API_KEY_STORAGE_KEY]: '',
+        })
       : undefined;
 
   state.pendingColdWrites++;
@@ -218,24 +213,24 @@ export function saveSettings(
       }
       const result = await storageArea.get([
         STORAGE_KEY,
-        API_KEY_STORAGE_KEY,
         VISION_API_KEY_STORAGE_KEY,
+        API_KEY_STORAGE_KEY,
       ]);
-      const rawSettings = result[STORAGE_KEY] as Partial<ExtensionSettings> | undefined;
-      const storedDeepSeekKey =
-        typeof result[API_KEY_STORAGE_KEY] === 'string'
-          ? (result[API_KEY_STORAGE_KEY] as string)
-          : undefined;
+      const rawSettings = result[STORAGE_KEY] as LegacyRawSettings | undefined;
       const storedVisionKey =
         typeof result[VISION_API_KEY_STORAGE_KEY] === 'string'
           ? (result[VISION_API_KEY_STORAGE_KEY] as string)
           : undefined;
-      const current = sanitizeSettings(rawSettings, storedDeepSeekKey, storedVisionKey);
+      const storedLegacyDeepSeekKey =
+        typeof result[API_KEY_STORAGE_KEY] === 'string'
+          ? (result[API_KEY_STORAGE_KEY] as string)
+          : undefined;
+      const current = sanitizeSettings(rawSettings, storedVisionKey, storedLegacyDeepSeekKey);
       const next = sanitizeSettings({ ...current, ...partial });
       await storageArea.set({
         [STORAGE_KEY]: next,
-        [API_KEY_STORAGE_KEY]: next.deepseekApiKey,
         [VISION_API_KEY_STORAGE_KEY]: next.visionApiKey,
+        [API_KEY_STORAGE_KEY]: '',
       });
       state.cachedSettings = next;
       return next;
@@ -249,10 +244,6 @@ export function saveSettings(
   });
 
   return task;
-}
-
-export function saveApiKey(apiKey: string): Promise<ExtensionSettings> {
-  return saveSettings({ deepseekApiKey: apiKey });
 }
 
 export function saveVisionApiKey(apiKey: string): Promise<ExtensionSettings> {

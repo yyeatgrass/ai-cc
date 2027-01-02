@@ -1,6 +1,5 @@
 import { CaptionStateManager } from '../lib/captions';
 import {
-  API_KEY_STORAGE_KEY,
   STATUS_CHECKING,
   STATUS_LISTENING,
   STATUS_READY,
@@ -585,11 +584,7 @@ async function handleSettingsUpdated(settings: ExtensionSettings): Promise<void>
 // Keep background and active tab synced even if the popup closes immediately after saving.
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== 'local') return;
-  if (
-    !(STORAGE_KEY in changes) &&
-    !(API_KEY_STORAGE_KEY in changes) &&
-    !(VISION_API_KEY_STORAGE_KEY in changes)
-  ) {
+  if (!(STORAGE_KEY in changes) && !(VISION_API_KEY_STORAGE_KEY in changes)) {
     return;
   }
 

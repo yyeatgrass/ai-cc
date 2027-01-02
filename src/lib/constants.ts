@@ -8,8 +8,10 @@ import type {
 
 export const DEEPSEEK_API_URL = 'https://api.deepseek.com/chat/completions';
 export const DEEPSEEK_MODEL = 'deepseek-chat';
+export const DEEPSEEK_VISION_MODEL = 'deepseek-flash';
 
 export const STORAGE_KEY = 'aiCcSettings';
+/** Legacy DeepSeek key slot, read once for automatic migration into `VISION_API_KEY_STORAGE_KEY`. */
 export const API_KEY_STORAGE_KEY = 'aiCcDeepSeekApiKey';
 export const VISION_API_KEY_STORAGE_KEY = 'aiCcVisionApiKey';
 export const CAPTURE_REGION_STORAGE_KEY = 'aiCcCaptureRegion';
@@ -20,7 +22,7 @@ export const STATUS_LISTENING = 'Listening (Native CC)';
 export const STATUS_WAITING = 'Waiting for native captions… (enable CC on the video)';
 export const STATUS_VISION_ACTIVE = 'Reading Video Text (Vision API)';
 export const STATUS_VISION_MISSING_KEY =
-  'Add a Vision API key in popup to read burned-in video text';
+  'Add an API key in popup to read burned-in video text';
 
 /**
  * Default normalized capture region (`x: 0.03..0.97`, `y: 0.35..0.99`).
@@ -41,6 +43,12 @@ export interface VisionProviderPreset {
 }
 
 export const VISION_PROVIDERS: readonly VisionProviderPreset[] = [
+  {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    endpoint: DEEPSEEK_API_URL,
+    defaultModel: DEEPSEEK_VISION_MODEL,
+  },
   {
     id: 'openai',
     label: 'OpenAI',
@@ -86,8 +94,7 @@ export function getVisionProviderPreset(providerId: VisionProviderId): VisionPro
 }
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
-  deepseekApiKey: '',
-  visionProvider: 'openai',
+  visionProvider: 'deepseek',
   visionApiKey: '',
   visionEndpoint: VISION_PROVIDERS[0].endpoint,
   visionModel: VISION_PROVIDERS[0].defaultModel,

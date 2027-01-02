@@ -9,7 +9,6 @@ import {
 } from '../lib/constants';
 import {
   loadSettings,
-  saveApiKey,
   saveSettings,
   saveVisionApiKey,
 } from '../lib/storage';
@@ -50,11 +49,6 @@ export async function initPopup(doc: Document = document): Promise<void> {
   const visionModelInput = getElement<HTMLInputElement>(doc, 'visionModelInput');
   const visionEndpointInput = getElement<HTMLInputElement>(doc, 'visionEndpointInput');
 
-  const apiKeyInput = getElement<HTMLInputElement>(doc, 'apiKeyInput');
-  const apiKeySaved = getElement<HTMLSpanElement>(doc, 'apiKeySaved');
-  const toggleKeyVisibility = getElement<HTMLButtonElement>(doc, 'toggleKeyVisibility');
-  const saveKeyBtn = getElement<HTMLButtonElement>(doc, 'saveKeyBtn');
-
   const modeSelect = getElement<HTMLSelectElement>(doc, 'modeSelect');
   const sourceLanguageSelect = getElement<HTMLSelectElement>(doc, 'sourceLanguageSelect');
   const languageSelect = getElement<HTMLSelectElement>(doc, 'languageSelect');
@@ -62,7 +56,6 @@ export async function initPopup(doc: Document = document): Promise<void> {
   const fontSizeValue = getElement<HTMLSpanElement>(doc, 'fontSizeValue');
 
   let currentTabId: number | null = null;
-  let lastSavedDeepSeekKey = '';
   let lastSavedVisionKey = '';
   let lastSavedVisionModel = DEFAULT_SETTINGS.visionModel;
   let lastSavedVisionEndpoint = DEFAULT_SETTINGS.visionEndpoint;
@@ -72,7 +65,6 @@ export async function initPopup(doc: Document = document): Promise<void> {
     phase: 'idle',
     message: 'Ready — Native CC or Vision API',
   };
-  let deepSeekSavedTimer: ReturnType<typeof setTimeout> | null = null;
   let visionSavedTimer: ReturnType<typeof setTimeout> | null = null;
   let resetBtnTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingSave: Promise<unknown> = Promise.resolve();
@@ -139,55 +131,31 @@ export async function initPopup(doc: Document = document): Promise<void> {
     updateRegionControls();
   }
 
-  function showSavedIndicator(
-    el: HTMLSpanElement,
-    hasValue: () => boolean,
-    timerRef: { current: ReturnType<typeof setTimeout> | null },
-    text: string,
-    transient = false,
-  ): void {
-    if (timerRef.current !== null) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
+  function showSavedIndicator(text: string, transient = false): void {
+    if (visionSavedTimer !== null) {
+      clearTimeout(visionSavedTimer);
+      visionSavedTimer = null;
     }
 
     if (!text) {
-      el.classList.add('hidden');
+      visionApiKeySaved.classList.add('hidden');
       return;
     }
 
-    el.textContent = text;
-    el.classList.remove('hidden');
+    visionApiKeySaved.textContent = text;
+    visionApiKeySaved.classList.remove('hidden');
 
     if (transient) {
-      timerRef.current = setTimeout(() => {
-        timerRef.current = null;
-        if (hasValue()) {
-          el.textContent = 'Saved locally';
+      visionSavedTimer = setTimeout(() => {
+        visionSavedTimer = null;
+        if (lastSavedVisionKey) {
+          visionApiKeySaved.textContent = 'Saved locally';
         } else {
-          el.classList.add('hidden');
+          visionApiKeySaved.classList.add('hidden');
         }
       }, 1800);
     }
   }
-
-  const deepSeekTimerBox = {
-    get current() {
-      return deepSeekSavedTimer;
-    },
-    set current(val: ReturnType<typeof setTimeout> | null) {
-      deepSeekSavedTimer = val;
-    },
-  };
-
-  const visionTimerBox = {
-    get current() {
-      return visionSavedTimer;
-    },
-    set current(val: ReturnType<typeof setTimeout> | null) {
-      visionSavedTimer = val;
-    },
-  };
 
   function applySettingsToForm(settings: ExtensionSettings): void {
     if (!dirtyFields.has('captionSource')) {
@@ -203,12 +171,7 @@ export async function initPopup(doc: Document = document): Promise<void> {
       toggleVisionKeyVisibility.textContent = 'Show';
       visionApiKeyInput.value = settings.visionApiKey;
       lastSavedVisionKey = settings.visionApiKey;
-      showSavedIndicator(
-        visionApiKeySaved,
-        () => Boolean(lastSavedVisionKey),
-        visionTimerBox,
-        settings.visionApiKey ? 'Saved locally' : '',
-      );
+      showSavedIndicator(settings.visionApiKey ? 'Saved locally' : '');
     }
 
     if (!dirtyFields.has('visionModel')) {
@@ -219,19 +182,6 @@ export async function initPopup(doc: Document = document): Promise<void> {
     if (!dirtyFields.has('visionEndpoint')) {
       visionEndpointInput.value = settings.visionEndpoint;
       lastSavedVisionEndpoint = settings.visionEndpoint;
-    }
-
-    if (!dirtyFields.has('deepseekApiKey')) {
-      apiKeyInput.type = 'password';
-      toggleKeyVisibility.textContent = 'Show';
-      apiKeyInput.value = settings.deepseekApiKey;
-      lastSavedDeepSeekKey = settings.deepseekApiKey;
-      showSavedIndicator(
-        apiKeySaved,
-        () => Boolean(lastSavedDeepSeekKey),
-        deepSeekTimerBox,
-        settings.deepseekApiKey ? 'Saved locally' : '',
-      );
     }
 
     if (!dirtyFields.has('captionMode')) {
@@ -363,24 +313,6 @@ export async function initPopup(doc: Document = document): Promise<void> {
     await broadcastSettings(updated);
   }
 
-  async function persistDeepSeekApiKey(forceNotify = false): Promise<void> {
-    const trimmed = apiKeyInput.value.trim();
-    if (!forceNotify && trimmed === lastSavedDeepSeekKey) {
-      return;
-    }
-
-    const updated = await trackSave(saveApiKey(trimmed));
-    lastSavedDeepSeekKey = updated.deepseekApiKey;
-    showSavedIndicator(
-      apiKeySaved,
-      () => Boolean(lastSavedDeepSeekKey),
-      deepSeekTimerBox,
-      updated.deepseekApiKey ? 'Saved' : 'Cleared',
-      true,
-    );
-    await broadcastSettings(updated);
-  }
-
   async function persistVisionApiKey(forceNotify = false): Promise<void> {
     const trimmed = visionApiKeyInput.value.trim();
     if (!forceNotify && trimmed === lastSavedVisionKey) {
@@ -389,13 +321,7 @@ export async function initPopup(doc: Document = document): Promise<void> {
 
     const updated = await trackSave(saveVisionApiKey(trimmed));
     lastSavedVisionKey = updated.visionApiKey;
-    showSavedIndicator(
-      visionApiKeySaved,
-      () => Boolean(lastSavedVisionKey),
-      visionTimerBox,
-      updated.visionApiKey ? 'Saved' : 'Cleared',
-      true,
-    );
+    showSavedIndicator(updated.visionApiKey ? 'Saved' : 'Cleared', true);
     await broadcastSettings(updated);
   }
 
@@ -422,7 +348,6 @@ export async function initPopup(doc: Document = document): Promise<void> {
   async function flushPendingSaves(): Promise<void> {
     await persistVisionApiKey(false);
     await persistVisionTextFields();
-    await persistDeepSeekApiKey(false);
     await pendingSave;
   }
 
@@ -433,7 +358,6 @@ export async function initPopup(doc: Document = document): Promise<void> {
   settingsForm.addEventListener('submit', (event) => {
     event.preventDefault();
     dirtyFields.add('visionApiKey');
-    dirtyFields.add('deepseekApiKey');
     dirtyFields.add('visionModel');
     dirtyFields.add('visionEndpoint');
     void flushPendingSaves();
@@ -579,31 +503,6 @@ export async function initPopup(doc: Document = document): Promise<void> {
 
   visionEndpointInput.addEventListener('blur', () => {
     void persistVisionTextFields();
-  });
-
-  toggleKeyVisibility.addEventListener('click', () => {
-    const masked = apiKeyInput.type === 'password';
-    apiKeyInput.type = masked ? 'text' : 'password';
-    toggleKeyVisibility.textContent = masked ? 'Hide' : 'Show';
-  });
-
-  saveKeyBtn.addEventListener('click', () => {
-    dirtyFields.add('deepseekApiKey');
-    void persistDeepSeekApiKey(true);
-  });
-
-  apiKeyInput.addEventListener('input', () => {
-    dirtyFields.add('deepseekApiKey');
-    void persistDeepSeekApiKey(false);
-  });
-
-  apiKeyInput.addEventListener('change', () => {
-    dirtyFields.add('deepseekApiKey');
-    void persistDeepSeekApiKey(true);
-  });
-
-  apiKeyInput.addEventListener('blur', () => {
-    void persistDeepSeekApiKey(false);
   });
 
   if (typeof window !== 'undefined') {

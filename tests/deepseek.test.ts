@@ -9,25 +9,25 @@ import {
 } from '../src/lib/deepseek';
 
 describe('resolveNativeCcTranslator', () => {
-  it('prefers DeepSeek whenever DeepSeek API key is configured', () => {
+  it('uses unified DeepSeek provider config when configured', () => {
     const resolved = resolveNativeCcTranslator({
-      deepseekApiKey: 'sk-deepseek',
-      visionApiKey: 'sk-vision',
-      visionEndpoint: 'https://api.openai.com/v1/chat/completions',
-      visionModel: 'gpt-4o-mini',
+      visionProvider: 'deepseek',
+      visionApiKey: 'sk-deepseek',
+      visionEndpoint: DEEPSEEK_API_URL,
+      visionModel: 'deepseek-flash',
     });
     expect(resolved).toEqual({
       apiKey: 'sk-deepseek',
       endpoint: DEEPSEEK_API_URL,
-      model: DEEPSEEK_MODEL,
+      model: 'deepseek-flash',
       providerLabel: 'DeepSeek',
       allowEmptyKey: false,
     });
   });
 
-  it('falls back to configured Vision API endpoint when DeepSeek API key is blank', () => {
+  it('uses unified OpenAI or local custom provider config cleanly', () => {
     const resolved = resolveNativeCcTranslator({
-      deepseekApiKey: '   ',
+      visionProvider: 'openai',
       visionApiKey: 'sk-vision-only',
       visionEndpoint: 'https://api.openai.com/v1/chat/completions',
       visionModel: 'gpt-4o-mini',
@@ -36,9 +36,18 @@ describe('resolveNativeCcTranslator', () => {
       apiKey: 'sk-vision-only',
       endpoint: 'https://api.openai.com/v1/chat/completions',
       model: 'gpt-4o-mini',
-      providerLabel: 'Vision API',
+      providerLabel: 'OpenAI',
       allowEmptyKey: false,
     });
+
+    const local = resolveNativeCcTranslator({
+      visionProvider: 'custom',
+      visionApiKey: '',
+      visionEndpoint: 'http://localhost:11434/v1/chat/completions',
+      visionModel: 'qwen2.5vl:7b',
+    });
+    expect(local.allowEmptyKey).toBe(true);
+    expect(local.providerLabel).toBe('API');
   });
 });
 

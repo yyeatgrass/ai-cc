@@ -13,7 +13,6 @@ import {
   loadSettings,
   resetCaptureRegion,
   sanitizeSettings,
-  saveApiKey,
   saveCaptureRegion,
   saveSettings,
   saveVisionApiKey,
@@ -53,7 +52,7 @@ function createMockLocalStorage(initial: Record<string, unknown> = {}) {
   return { store, local };
 }
 
-describe('settings, API keys & capture region persistence (chrome.storage.local)', () => {
+describe('settings, unified API key & capture region persistence (chrome.storage.local)', () => {
   const originalChrome = (globalThis as { chrome?: unknown }).chrome;
 
   beforeEach(() => {
@@ -67,10 +66,9 @@ describe('settings, API keys & capture region persistence (chrome.storage.local)
     (globalThis as { chrome?: unknown }).chrome = originalChrome;
   });
 
-  it('persists deepseekApiKey, visionApiKey, provider preset, and sourceLanguage across reloads', async () => {
+  it('persists visionApiKey, provider preset, and sourceLanguage across reloads', async () => {
     expect(await loadSettings()).toEqual(DEFAULT_SETTINGS);
 
-    await saveApiKey('  sk-live-secret-12345  ');
     await saveVisionApiKey('  AIza-vision-secret  ');
     await saveSettings({
       visionProvider: 'gemini',
@@ -83,7 +81,6 @@ describe('settings, API keys & capture region persistence (chrome.storage.local)
     });
 
     const reloaded = await loadSettings();
-    expect(reloaded.deepseekApiKey).toBe('sk-live-secret-12345');
     expect(reloaded.visionApiKey).toBe('AIza-vision-secret');
     expect(reloaded.visionProvider).toBe('gemini');
     expect(reloaded.visionModel).toBe('gemini-2.5-flash');
@@ -93,39 +90,36 @@ describe('settings, API keys & capture region persistence (chrome.storage.local)
     expect(reloaded.fontSize).toBe(24);
   });
 
-  it('does not lose API keys when concurrent saves happen simultaneously', async () => {
+  it('does not lose the API key when concurrent saves happen simultaneously', async () => {
     await Promise.all([
-      saveApiKey('sk-concurrent-key'),
       saveVisionApiKey('sk-vision-concurrent'),
       saveSettings({ sourceLanguage: 'en' }),
       saveSettings({ targetLanguage: 'zh-TW' }),
-      saveSettings({ captionMode: 'translated_only' }),
+      saveSettings({ captionMode: 'bilingual' }),
     ]);
 
     const reloaded = await loadSettings();
-    expect(reloaded.deepseekApiKey).toBe('sk-concurrent-key');
     expect(reloaded.visionApiKey).toBe('sk-vision-concurrent');
     expect(reloaded.sourceLanguage).toBe('en');
     expect(reloaded.targetLanguage).toBe('zh-TW');
-    expect(reloaded.captionMode).toBe('translated_only');
+    expect(reloaded.captionMode).toBe('bilingual');
   });
 
-  it('recovers API keys written directly to authoritative key storage slots', async () => {
+  it('recovers unified API key written directly to VISION_API_KEY_STORAGE_KEY', async () => {
     const { local } = createMockLocalStorage({
-      [API_KEY_STORAGE_KEY]: 'sk-saved-before-popup-close',
       [VISION_API_KEY_STORAGE_KEY]: 'sk-vision-before-close',
     });
     (globalThis as { chrome?: unknown }).chrome = { storage: { local } };
 
     const loaded = await loadSettings();
-    expect(loaded.deepseekApiKey).toBe('sk-saved-before-popup-close');
     expect(loaded.visionApiKey).toBe('sk-vision-before-close');
   });
 
-  it('maintains backward compatibility with legacy STORAGE_KEY records and supports clearing keys', async () => {
+  it('migrates legacy DeepSeek API key records automatically and supports clearing key cleanly', async () => {
     const { local } = createMockLocalStorage({
+      [API_KEY_STORAGE_KEY]: 'sk-legacy-deepseek-key',
       [STORAGE_KEY]: {
-        deepseekApiKey: 'sk-legacy-key',
+        deepseekApiKey: 'sk-legacy-deepseek-key',
         targetLanguage: 'ko',
         whisperModel: 'Xenova/whisper-tiny',
       },
@@ -133,21 +127,23 @@ describe('settings, API keys & capture region persistence (chrome.storage.local)
     (globalThis as { chrome?: unknown }).chrome = { storage: { local } };
 
     const loaded = await loadSettings();
-    expect(loaded.deepseekApiKey).toBe('sk-legacy-key');
-    expect(loaded.visionProvider).toBe(DEFAULT_SETTINGS.visionProvider);
+    expect(loaded.visionApiKey).toBe('sk-legacy-deepseek-key');
+    expect(loaded.visionProvider).toBe('deepseek');
+    expect(loaded.visionModel).toBe('deepseek-flash');
     expect(loaded.captionSource).toBe('auto');
     expect(loaded.sourceLanguage).toBe('auto');
     expect(loaded.targetLanguage).toBe('ko');
     expect('whisperModel' in loaded).toBe(false);
+    expect('deepseekApiKey' in loaded).toBe(false);
 
-    await saveApiKey('');
+    // Clearing the unified key also clears legacy slot so it does not resurrect on reload
+    await saveVisionApiKey('');
     const cleared = await loadSettings();
-    expect(cleared.deepseekApiKey).toBe('');
+    expect(cleared.visionApiKey).toBe('');
   });
 
   it('sanitizes invalid settings safely and fills preset defaults for non-custom providers', () => {
     const sanitized = sanitizeSettings({
-      deepseekApiKey: '  sk-clean  ',
       visionApiKey: '  sk-vis  ',
       visionProvider: 'dashscope',
       visionEndpoint: '',
@@ -158,7 +154,6 @@ describe('settings, API keys & capture region persistence (chrome.storage.local)
       fontSize: 999,
     });
 
-    expect(sanitized.deepseekApiKey).toBe('sk-clean');
     expect(sanitized.visionApiKey).toBe('sk-vis');
     expect(sanitized.visionProvider).toBe('dashscope');
     expect(sanitized.visionEndpoint).toContain('dashscope.aliyuncs.com');
