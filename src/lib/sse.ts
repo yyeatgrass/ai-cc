@@ -34,6 +34,7 @@ interface StreamChunkPayload {
 export async function readOpenAiChatStream(
   response: Response,
   onAccumulated?: (accumulated: string) => void,
+  signal?: AbortSignal,
 ): Promise<string> {
   if (!response.body) {
     return '';
@@ -72,9 +73,9 @@ export async function readOpenAiChatStream(
   };
 
   try {
-    while (!doneStream) {
+    while (!doneStream && !signal?.aborted) {
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done || signal?.aborted) break;
       buffer += decoder.decode(value, { stream: true });
 
       let nlIndex = buffer.indexOf('\n');
@@ -82,18 +83,26 @@ export async function readOpenAiChatStream(
         const line = buffer.slice(0, nlIndex);
         buffer = buffer.slice(nlIndex + 1);
         processLine(line);
-        if (doneStream) break;
+        if (doneStream || signal?.aborted) break;
         nlIndex = buffer.indexOf('\n');
       }
     }
 
     buffer += decoder.decode();
-    if (!doneStream && buffer.trim()) {
+    if (!doneStream && !signal?.aborted && buffer.trim()) {
       for (const line of buffer.split(/\r?\n/)) {
         processLine(line);
+        if (doneStream || signal?.aborted) break;
       }
     }
   } finally {
+    if (signal?.aborted) {
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignore cancel failures
+      }
+    }
     try {
       reader.releaseLock();
     } catch {

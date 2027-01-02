@@ -10,6 +10,7 @@ import {
   readOpenAiChatStream,
   shouldRetryWithoutStream,
 } from './sse';
+import { normalizeSubtitleForCompare } from './video-frame';
 
 export interface VisionExtractInput {
   imageDataUrl: string;
@@ -21,8 +22,10 @@ export interface VisionExtractInput {
   targetLanguage: string;
   sourceLanguage?: string;
   recentContext?: string[];
+  currentSubtitle?: string;
   imageDetail?: 'low' | 'high' | 'auto';
   stream?: boolean;
+  onSource?: (sourceText: string) => void;
   onPartial?: (partialText: string) => void;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
@@ -31,11 +34,17 @@ export interface VisionExtractInput {
 
 export interface VisionExtractResult {
   hasText: boolean;
+  unchanged?: boolean;
   original: string;
   translated: string;
   error?: string;
   isMissingKey?: boolean;
   isRateLimited?: boolean;
+}
+
+export interface VisionStreamState {
+  completedSource: string;
+  preview: string;
 }
 
 interface VisionChatCompletionResponse {
@@ -60,6 +69,9 @@ const NON_SUBTITLE_NOISE_PATTERNS: readonly RegExp[] = [
 ];
 
 const EMPTY_SENTINELS = ['NONE', 'NULL', 'N/A', 'NO TEXT', 'NO SUBTITLE', 'NO CAPTIONS'];
+const UNCHANGED_SENTINELS = ['SAME', 'UNCHANGED', 'NO CHANGE'];
+const SOURCE_LABEL_RE = /^(?:s|src|source|original)\s*[:：]\s*(.*)$/i;
+const TRANSLATION_LABEL_RE = /^(?:t|tr|trans|translated|translation)\s*[:：]\s*(.*)$/i;
 
 export function isLocalVisionEndpoint(endpoint: string): boolean {
   return LOCAL_ENDPOINT_RE.test(endpoint.trim());
@@ -114,8 +126,9 @@ export function buildVisionSystemPrompt(
       'Real-time video subtitle OCR.',
       sourceHint,
       ignoreRule,
-      'Reply ONLY with the cleanly punctuated subtitle in its original language without translating (no JSON, no quotes, no commentary).',
       'If no subtitle is visible, reply ONLY: NONE',
+      'If a current on-screen subtitle is provided and this frame shows the same subtitle (ignoring minor punctuation/spacing differences), reply ONLY: SAME',
+      'Otherwise reply ONLY with the cleanly punctuated subtitle in its original language without translating (no JSON, no quotes, no commentary).',
     ]
       .filter(Boolean)
       .join(' ');
@@ -126,12 +139,14 @@ export function buildVisionSystemPrompt(
       'Real-time video subtitle OCR and translator.',
       sourceHint,
       ignoreRule,
-      `Translate the subtitle naturally and concisely${sourceName ? ` from ${sourceName}` : ''} into ${targetName} (${targetLanguage}).`,
-      'Reply ONLY with the translation (no original text, no JSON, no quotes, no commentary).',
       'If no subtitle is visible, reply ONLY: NONE',
+      'If a current on-screen subtitle is provided and this frame shows the same subtitle (ignoring minor punctuation/spacing differences), reply ONLY: SAME',
+      'Otherwise reply with EXACTLY 2 lines (no JSON, no quotes, no commentary), joining multi-line subtitles onto one line with spaces:',
+      'S: <exact burned-in subtitle in its original language>',
+      `T: <natural, concise translation${sourceName ? ` from ${sourceName}` : ''} into ${targetName} (${targetLanguage})>`,
     ]
       .filter(Boolean)
-      .join(' ');
+      .join('\n');
   }
 
   return [
@@ -140,27 +155,40 @@ export function buildVisionSystemPrompt(
     ignoreRule,
     `Transcribe the subtitle in "original" and translate naturally${sourceName ? ` from ${sourceName}` : ''} into ${targetName} (${targetLanguage}) in "translated".`,
     'If no subtitle is visible, reply strictly as JSON: {"has_text": false, "original": "", "translated": ""}.',
+    'If a current on-screen subtitle is provided and this frame shows the same subtitle, reply strictly as JSON: {"unchanged": true}.',
     'Otherwise reply strictly as JSON: {"has_text": true, "original": "...", "translated": "..."}.',
   ]
     .filter(Boolean)
     .join(' ');
 }
 
-export function buildVisionUserText(recentContext?: string[]): string {
+export function buildVisionUserText(
+  recentContext?: string[],
+  currentSubtitle?: string,
+): string {
+  const active = currentSubtitle?.trim() ?? '';
+  const activeKey = active ? normalizeSubtitleForCompare(active) : '';
+
   const contextLines = (recentContext ?? [])
-    .slice(-2)
     .map((line) => line.trim())
-    .filter(Boolean);
+    .filter(
+      (line) =>
+        line.length > 0 && (!activeKey || normalizeSubtitleForCompare(line) !== activeKey),
+    )
+    .slice(-2);
 
-  if (contextLines.length === 0) {
-    return 'Read the burned-in subtitle in this frame.';
+  const parts: string[] = [];
+  if (contextLines.length > 0) {
+    parts.push(
+      'Recent subtitles (context only; do not repeat unless shown):',
+      ...contextLines.map((line) => `- ${line}`),
+    );
   }
-
-  return [
-    'Recent subtitles (context only; do not repeat unless shown):',
-    ...contextLines.map((line) => `- ${line}`),
-    'Read the burned-in subtitle in this frame.',
-  ].join('\n');
+  if (active) {
+    parts.push(`Current on-screen subtitle (reply ONLY SAME if still shown): ${active}`);
+  }
+  parts.push('Read the burned-in subtitle in this frame.');
+  return parts.join('\n');
 }
 
 function stripCodeFences(content: string): string {
@@ -193,42 +221,195 @@ function cleanExtractedText(raw: string): string {
   return normalized;
 }
 
-function isPotentialEmptySentinel(text: string): boolean {
-  const upper = text.trim().toUpperCase().replace(/[.!?]+$/, '');
+function normalizeSentinelCandidate(text: string): string {
+  const stripped = stripOuterQuotes(text.trim())
+    .replace(/^\[|\]$/g, '')
+    .trim()
+    .toUpperCase()
+    .replace(/[.!?]+$/, '')
+    .trim();
+  return stripped;
+}
+
+function isUnchangedSentinel(text: string): boolean {
+  const upper = normalizeSentinelCandidate(text);
+  if (!upper) return false;
+  return UNCHANGED_SENTINELS.includes(upper);
+}
+
+function isPotentialSentinel(text: string): boolean {
+  const upper = normalizeSentinelCandidate(text);
   if (!upper) return true;
-  return EMPTY_SENTINELS.some((sentinel) => sentinel.startsWith(upper) || upper === sentinel);
+  return (
+    EMPTY_SENTINELS.some((sentinel) => sentinel.startsWith(upper) || upper === sentinel) ||
+    UNCHANGED_SENTINELS.some((sentinel) => sentinel.startsWith(upper) || upper === sentinel)
+  );
+}
+
+function cleanStreamingFragment(raw: string): string {
+  const unquoted = raw.replace(/^["'“]+/, '').replace(/["'”]+$/, '');
+  const collapsed = unquoted.replace(/\s+/g, ' ').trim();
+  if (!collapsed || isPotentialSentinel(collapsed)) {
+    return '';
+  }
+  return cleanExtractedText(collapsed);
+}
+
+function extractCompletedJsonStringField(raw: string, keys: readonly string[]): string {
+  for (const key of keys) {
+    const pattern = new RegExp(`"${key}"\\s*:\\s*"`, 'i');
+    const match = pattern.exec(raw);
+    if (!match) continue;
+
+    let i = match.index + match[0].length;
+    let out = '';
+    while (i < raw.length) {
+      const ch = raw[i];
+      if (ch === '\\') {
+        if (i + 1 >= raw.length) return '';
+        const next = raw[i + 1];
+        if (next === 'n' || next === 't') {
+          out += ' ';
+          i += 2;
+        } else if (next === '"' || next === '\\' || next === '/') {
+          out += next;
+          i += 2;
+        } else if (next === 'u' && i + 5 < raw.length) {
+          const code = Number.parseInt(raw.slice(i + 2, i + 6), 16);
+          if (!Number.isNaN(code)) {
+            out += String.fromCharCode(code);
+            i += 6;
+          } else {
+            return '';
+          }
+        } else {
+          return '';
+        }
+        continue;
+      }
+      if (ch === '"') {
+        const cleaned = cleanExtractedText(out);
+        if (cleaned && !isUnchangedSentinel(cleaned)) {
+          return cleaned;
+        }
+        return '';
+      }
+      out += ch;
+      i++;
+    }
+  }
+  return '';
 }
 
 /**
- * Extracts safe displayable preview text while a Vision API response is still streaming.
- * Suppresses sentinel prefixes (`N`, `NO`, `NONE`), timestamps, and raw JSON syntax.
+ * Extracts completed burned-in source text (once line 1 / `"original"` completes) and safe
+ * displayable preview text while a Vision API response is still streaming.
+ * Suppresses sentinel prefixes (`NONE`, `SAME`), timestamps, source-only prefixes, and raw JSON.
  */
-export function extractVisionStreamPreview(accumulated: string, mode: CaptionMode): string {
+export function extractVisionStreamState(
+  accumulated: string,
+  mode: CaptionMode,
+): VisionStreamState {
   const trimmed = accumulated.trimStart();
-  if (!trimmed) return '';
+  if (!trimmed) return { completedSource: '', preview: '' };
 
   if (trimmed.startsWith('{') || trimmed.startsWith('```')) {
-    if (/"has_?text"\s*:\s*false/i.test(trimmed)) {
-      return '';
+    if (
+      /"has_?text"\s*:\s*false/i.test(trimmed) ||
+      /"unchanged"\s*:\s*true/i.test(trimmed)
+    ) {
+      return { completedSource: '', preview: '' };
     }
+    const completedSource = extractCompletedJsonStringField(trimmed, [
+      'original',
+      'cleaned',
+      'subtitle',
+      'text',
+      'source',
+    ]);
     const keys =
       mode === 'cleanup_only'
         ? ['original', 'cleaned', 'subtitle', 'text']
         : ['translated', 'translation', 'target'];
     const partialField = extractPartialJsonStringField(trimmed, keys);
-    if (!partialField || isPotentialEmptySentinel(partialField)) {
-      return '';
-    }
-    return cleanExtractedText(partialField);
+    const preview =
+      partialField && !isPotentialSentinel(partialField)
+        ? cleanExtractedText(partialField)
+        : '';
+    return { completedSource, preview };
   }
 
-  // Strip a single leading quote while streaming so partial output doesn't show `"`
-  const unquoted = trimmed.replace(/^["'“]+/, '').replace(/["'”]+$/, '');
-  const collapsed = unquoted.replace(/\s+/g, ' ').trim();
-  if (!collapsed || isPotentialEmptySentinel(collapsed)) {
-    return '';
+  if (mode === 'cleanup_only') {
+    const strippedLabel = trimmed.replace(SOURCE_LABEL_RE, '$1');
+    return {
+      completedSource: '',
+      preview: cleanStreamingFragment(strippedLabel),
+    };
   }
-  return cleanExtractedText(collapsed);
+
+  // `translated_only` (and plain-text `bilingual`) uses `S: <source>\nT: <translation>`
+  const rawLines = trimmed.split(/\r?\n/);
+
+  let translationLineIdx = -1;
+  let translationFirstText = '';
+  for (let i = 0; i < rawLines.length; i++) {
+    const match = rawLines[i].trimStart().match(TRANSLATION_LABEL_RE);
+    if (match) {
+      translationLineIdx = i;
+      translationFirstText = match[1];
+      break;
+    }
+  }
+
+  if (translationLineIdx !== -1) {
+    const sourceLines = rawLines
+      .slice(0, translationLineIdx)
+      .map((line, idx) => {
+        const t = line.trim();
+        if (idx === 0) {
+          const m = t.match(SOURCE_LABEL_RE);
+          return m ? m[1] : t;
+        }
+        return t;
+      })
+      .filter(Boolean);
+
+    const rawSource = cleanExtractedText(sourceLines.join(' '));
+    const completedSource = rawSource && !isUnchangedSentinel(rawSource) ? rawSource : '';
+
+    const translationParts = [
+      translationFirstText,
+      ...rawLines.slice(translationLineIdx + 1),
+    ];
+    const preview = cleanStreamingFragment(translationParts.join(' '));
+    return { completedSource, preview };
+  }
+
+  // If line 0 starts with `S:` (or partial `S`), wait for the `T:` line so we never
+  // flash burned-in source text (including multi-line source text) as a translation preview.
+  if (SOURCE_LABEL_RE.test(rawLines[0].trimStart())) {
+    return { completedSource: '', preview: '' };
+  }
+
+  // Fallback for unlabeled 2-line output (`<source>\n<translation>`)
+  if (rawLines.length >= 2) {
+    const rawSource = cleanExtractedText(rawLines[0]);
+    const completedSource = rawSource && !isUnchangedSentinel(rawSource) ? rawSource : '';
+    const preview = cleanStreamingFragment(rawLines.slice(1).join(' '));
+    return { completedSource, preview };
+  }
+
+  // Still on line 1 without `T:` label — wait for `\n` or `T:` to avoid flashing source/SAME/NONE
+  return { completedSource: '', preview: '' };
+}
+
+/**
+ * Extracts safe displayable preview text while a Vision API response is still streaming.
+ * Suppresses sentinel prefixes (`N`, `NO`, `NONE`, `SAME`), source line `S:`, timestamps,
+ * and raw JSON syntax.
+ */
+export function extractVisionStreamPreview(accumulated: string, mode: CaptionMode): string {
+  return extractVisionStreamState(accumulated, mode).preview;
 }
 
 function readStringField(obj: Record<string, unknown>, keys: string[]): string {
@@ -270,10 +451,14 @@ function extractMessageContentString(
 export function parseVisionResponseContent(
   content: string,
   mode: CaptionMode,
-): { hasText: boolean; original: string; translated: string } {
+): { hasText: boolean; unchanged?: boolean; original: string; translated: string } {
   const stripped = stripCodeFences(content);
   if (!stripped) {
     return { hasText: false, original: '', translated: '' };
+  }
+
+  if (isUnchangedSentinel(stripped)) {
+    return { hasText: true, unchanged: true, original: '', translated: '' };
   }
 
   const tryParseJson = (candidate: string): Record<string, unknown> | null => {
@@ -297,6 +482,16 @@ export function parseVisionResponseContent(
   }
 
   if (parsed) {
+    const explicitUnchanged = readBooleanField(parsed, [
+      'unchanged',
+      'is_same',
+      'isSame',
+      'same',
+    ]);
+    if (explicitUnchanged === true) {
+      return { hasText: true, unchanged: true, original: '', translated: '' };
+    }
+
     const explicitHasText = readBooleanField(parsed, [
       'has_text',
       'hasText',
@@ -308,12 +503,14 @@ export function parseVisionResponseContent(
       return { hasText: false, original: '', translated: '' };
     }
 
-    const original = cleanExtractedText(
-      readStringField(parsed, ['original', 'cleaned', 'subtitle', 'text', 'source']),
-    );
-    const translated = cleanExtractedText(
-      readStringField(parsed, ['translated', 'translation', 'target']),
-    );
+    const rawOriginal = readStringField(parsed, ['original', 'cleaned', 'subtitle', 'text', 'source']);
+    const rawTranslated = readStringField(parsed, ['translated', 'translation', 'target']);
+    if (isUnchangedSentinel(rawOriginal) || isUnchangedSentinel(rawTranslated)) {
+      return { hasText: true, unchanged: true, original: '', translated: '' };
+    }
+
+    const original = cleanExtractedText(rawOriginal);
+    const translated = cleanExtractedText(rawTranslated);
 
     if (mode === 'cleanup_only') {
       const finalOriginal = original || translated;
@@ -334,9 +531,76 @@ export function parseVisionResponseContent(
     };
   }
 
-  // Direct plain-text response (primary path for translated_only and cleanup_only)
-  const cleanedLines = stripped
+  // Tagged `S: <source>\nT: <translation>` plain-text response
+  const rawLines = stripped
     .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  let hasTaggedLabels = false;
+  let activeSection: 'none' | 'source' | 'translation' = 'none';
+  const taggedSourceParts: string[] = [];
+  const taggedTranslationParts: string[] = [];
+
+  for (const line of rawLines) {
+    const srcMatch = line.match(SOURCE_LABEL_RE);
+    if (srcMatch) {
+      hasTaggedLabels = true;
+      activeSection = 'source';
+      if (srcMatch[1].trim()) {
+        taggedSourceParts.push(srcMatch[1].trim());
+      }
+      continue;
+    }
+
+    const trMatch = line.match(TRANSLATION_LABEL_RE);
+    if (trMatch) {
+      hasTaggedLabels = true;
+      activeSection = 'translation';
+      if (trMatch[1].trim()) {
+        taggedTranslationParts.push(trMatch[1].trim());
+      }
+      continue;
+    }
+
+    if (activeSection === 'source') {
+      taggedSourceParts.push(line);
+    } else if (activeSection === 'translation') {
+      taggedTranslationParts.push(line);
+    }
+  }
+
+  if (hasTaggedLabels) {
+    const joinedSource = taggedSourceParts.join(' ');
+    const joinedTranslation = taggedTranslationParts.join(' ');
+    if (isUnchangedSentinel(joinedSource) || isUnchangedSentinel(joinedTranslation)) {
+      return { hasText: true, unchanged: true, original: '', translated: '' };
+    }
+
+    const original = cleanExtractedText(joinedSource);
+    const translated = cleanExtractedText(joinedTranslation);
+
+    if (mode === 'cleanup_only') {
+      const finalOriginal = original || translated;
+      if (!finalOriginal) {
+        return { hasText: false, original: '', translated: '' };
+      }
+      return { hasText: true, original: finalOriginal, translated: '' };
+    }
+
+    if (!original && !translated) {
+      return { hasText: false, original: '', translated: '' };
+    }
+
+    return {
+      hasText: true,
+      original: original || translated,
+      translated: mode === 'translated_only' ? translated || original : translated,
+    };
+  }
+
+  // Unlabeled plain-text response fallback
+  const cleanedLines = rawLines
     .map((l) => cleanExtractedText(l))
     .filter(Boolean);
 
@@ -344,11 +608,22 @@ export function parseVisionResponseContent(
     return { hasText: false, original: '', translated: '' };
   }
 
+  if (cleanedLines.length === 1 && isUnchangedSentinel(cleanedLines[0])) {
+    return { hasText: true, unchanged: true, original: '', translated: '' };
+  }
+
   if (mode === 'cleanup_only') {
     return { hasText: true, original: cleanedLines.join(' '), translated: '' };
   }
   if (mode === 'translated_only') {
-    const text = cleanedLines.join(' ');
+    if (cleanedLines.length >= 2) {
+      return {
+        hasText: true,
+        original: cleanedLines[0],
+        translated: cleanedLines.slice(1).join(' '),
+      };
+    }
+    const text = cleanedLines[0];
     return { hasText: true, original: text, translated: text };
   }
   if (cleanedLines.length >= 2) {
@@ -433,7 +708,7 @@ export async function extractAndTranslateVideoFrame(
     {
       role: 'user',
       content: [
-        { type: 'text', text: buildVisionUserText(input.recentContext) },
+        { type: 'text', text: buildVisionUserText(input.recentContext, input.currentSubtitle) },
         {
           type: 'image_url',
           image_url: {
@@ -447,7 +722,7 @@ export async function extractAndTranslateVideoFrame(
 
   const wantsJsonFormat = input.mode === 'bilingual';
   const wantsStream = input.stream !== false;
-  const maxTokens = input.mode === 'bilingual' ? 200 : 120;
+  const maxTokens = input.mode === 'cleanup_only' ? 120 : 200;
 
   const sendRequest = async (opts: {
     includeResponseFormat: boolean;
@@ -535,17 +810,33 @@ export async function extractAndTranslateVideoFrame(
     let rawContent = '';
     if (isEventStreamResponse(response)) {
       let lastPreview = '';
-      rawContent = await readOpenAiChatStream(response, (accumulated) => {
-        if (!input.onPartial) return;
-        const preview = extractVisionStreamPreview(accumulated, input.mode);
-        if (preview && preview !== lastPreview) {
-          lastPreview = preview;
-          input.onPartial(preview);
-        }
-      });
+      let emittedSource = '';
+      rawContent = await readOpenAiChatStream(
+        response,
+        (accumulated) => {
+          const state = extractVisionStreamState(accumulated, input.mode);
+          if (state.completedSource && state.completedSource !== emittedSource) {
+            emittedSource = state.completedSource;
+            input.onSource?.(state.completedSource);
+            if (controller.signal.aborted || input.signal?.aborted) {
+              return;
+            }
+          }
+          if (!input.onPartial) return;
+          if (state.preview && state.preview !== lastPreview) {
+            lastPreview = state.preview;
+            input.onPartial(state.preview);
+          }
+        },
+        controller.signal,
+      );
     } else {
       const data = (await response.json()) as VisionChatCompletionResponse;
       rawContent = extractMessageContentString(data?.choices?.[0]?.message?.content);
+    }
+
+    if (input.signal?.aborted) {
+      return { hasText: false, original: '', translated: '' };
     }
 
     if (!rawContent.trim()) {
@@ -555,6 +846,7 @@ export async function extractAndTranslateVideoFrame(
     const parsed = parseVisionResponseContent(rawContent, input.mode);
     return {
       hasText: parsed.hasText,
+      ...(parsed.unchanged ? { unchanged: true } : {}),
       original: parsed.original,
       translated: parsed.translated,
     };

@@ -1028,11 +1028,12 @@ function initOverlayController(): void {
 
       if (!imageDataUrl || !visionEnabled) return;
 
-      // Non-blocking dispatch: background acknowledges immediately and manages pipelining/coalescing
+      // Non-blocking dispatch: background acknowledges immediately and manages coalescing/dedup
       chrome.runtime
         .sendMessage({
           type: 'VISION_FRAME_REQUEST',
           imageDataUrl,
+          ...(forceCapture ? { urgent: true } : {}),
         } satisfies RuntimeMessage)
         .catch(() => {
           // Background worker may be waking

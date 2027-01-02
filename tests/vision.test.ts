@@ -11,6 +11,7 @@ import {
   buildVisionUserText,
   extractAndTranslateVideoFrame,
   extractVisionStreamPreview,
+  extractVisionStreamState,
   hasUsableVisionConfig,
   isLocalVisionEndpoint,
   parseVisionResponseContent,
@@ -103,32 +104,67 @@ describe('Vision prompt builders & resilient response parser', () => {
     const translatedOnly = buildVisionSystemPrompt('translated_only', 'en', 'ja');
     expect(translatedOnly).toContain('English (en)');
     expect(translatedOnly).toContain('from Japanese');
-    expect(translatedOnly).toContain('no original text');
+    expect(translatedOnly).toContain('S:');
+    expect(translatedOnly).toContain('T:');
+    expect(translatedOnly).toContain('SAME');
     expect(translatedOnly).toContain('NONE');
   });
 
-  it('extracts safe streaming previews without flashing NONE or raw JSON', () => {
+  it('extracts safe streaming previews without flashing NONE, SAME, source text, or raw JSON', () => {
     expect(extractVisionStreamPreview('N', 'translated_only')).toBe('');
     expect(extractVisionStreamPreview('NO', 'translated_only')).toBe('');
     expect(extractVisionStreamPreview('NONE', 'translated_only')).toBe('');
-    expect(extractVisionStreamPreview('请', 'translated_only')).toBe('请');
-    expect(extractVisionStreamPreview('请按照适合自己的速度', 'translated_only')).toBe(
-      '请按照适合自己的速度',
+    expect(extractVisionStreamPreview('S', 'translated_only')).toBe('');
+    expect(extractVisionStreamPreview('SA', 'translated_only')).toBe('');
+    expect(extractVisionStreamPreview('SAME', 'translated_only')).toBe('');
+    expect(
+      extractVisionStreamPreview(
+        'S: 出来れば、つま先立てずに\nベタ足の状態でもできるように!!',
+        'translated_only',
+      ),
+    ).toBe('');
+
+    const midStream = extractVisionStreamState(
+      'S: 出来れば、つま先立てずに\nベタ足の状態でもできるように!!\nT: 尽量不踮脚尖',
+      'translated_only',
     );
+    expect(midStream).toEqual({
+      completedSource: '出来れば、つま先立てずに ベタ足の状態でもできるように!!',
+      preview: '尽量不踮脚尖',
+    });
+
+    expect(extractVisionStreamPreview('请', 'cleanup_only')).toBe('请');
+    expect(
+      extractVisionStreamPreview(
+        'S: 自分に合った早さで\nT: 请按照适合自己的速度',
+        'translated_only',
+      ),
+    ).toBe('请按照适合自己的速度');
     expect(
       extractVisionStreamPreview('{"has_text": true, "translated": "你好世', 'bilingual'),
     ).toBe('你好世');
     expect(extractVisionStreamPreview('{"has_text": false', 'bilingual')).toBe('');
+    expect(extractVisionStreamPreview('{"unchanged": true}', 'bilingual')).toBe('');
   });
 
-  it('includes up to 2 recent subtitle lines as continuity context', () => {
+  it('includes up to 2 recent subtitle lines and current on-screen subtitle without duplication', () => {
     const text = buildVisionUserText(['line 1', 'line 2', 'line 3']);
     expect(text).not.toContain('line 1');
     expect(text).toContain('- line 2');
     expect(text).toContain('- line 3');
+
+    const withCurrent = buildVisionUserText(
+      ['前の字幕', '出来れば、つま先立てずに ベタ足の状態でもできるように!!'],
+      '出来れば、つま先立てずに ベタ足の状態でもできるように!!',
+    );
+    expect(withCurrent).toContain('- 前の字幕');
+    expect(withCurrent).not.toContain('- 出来れば');
+    expect(withCurrent).toContain(
+      'Current on-screen subtitle (reply ONLY SAME if still shown): 出来れば、つま先立てずに ベタ足の状態でもできるように!!',
+    );
   });
 
-  it('parses strict JSON, markdown-fenced JSON, prose-wrapped JSON, and alternate field names', () => {
+  it('parses strict JSON, tagged S:/T: lines, SAME sentinel, and plain-text fallbacks', () => {
     expect(
       parseVisionResponseContent(
         '{"has_text": true, "original": "胸と膝でお腹を挟むイメージ", "translated": "想象用胸部和膝盖夹住腹部"}',
@@ -184,7 +220,33 @@ describe('Vision prompt builders & resilient response parser', () => {
       translated: '',
     });
 
-    // Direct plain-text translated_only & NONE sentinel handling
+    // Tagged S:/T: including multi-line burned-in source subtitle
+    expect(
+      parseVisionResponseContent(
+        'S: 出来れば、つま先立てずに\nベタ足の状態でもできるように!!\nT: 尽量不踮脚尖，在全脚掌着地的状态下也能做到！！',
+        'translated_only',
+      ),
+    ).toEqual({
+      hasText: true,
+      original: '出来れば、つま先立てずに ベタ足の状態でもできるように!!',
+      translated: '尽量不踮脚尖，在全脚掌着地的状态下也能做到！！',
+    });
+
+    // SAME / unchanged sentinels
+    expect(parseVisionResponseContent('SAME', 'translated_only')).toEqual({
+      hasText: true,
+      unchanged: true,
+      original: '',
+      translated: '',
+    });
+    expect(parseVisionResponseContent('{"unchanged": true}', 'bilingual')).toEqual({
+      hasText: true,
+      unchanged: true,
+      original: '',
+      translated: '',
+    });
+
+    // Single-line plain-text fallback & NONE sentinel handling
     expect(parseVisionResponseContent('请按照适合自己的速度来练习', 'translated_only')).toEqual({
       hasText: true,
       original: '请按照适合自己的速度来练习',
@@ -359,12 +421,67 @@ describe('extractAndTranslateVideoFrame', () => {
     expect(netRes.error).toContain('Failed to fetch');
   });
 
-  it('streams SSE chunks incrementally via onPartial in translated_only mode', async () => {
+  it('streams SSE S:/T: chunks via onSource and onPartial in translated_only mode', async () => {
     const encoder = new TextEncoder();
     const sseChunks = [
-      'data: {"choices":[{"delta":{"content":"请按"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"S: 自分に合った早さで練習してみてください\\n"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"T: 请按"}}]}\n\n',
       'data: {"choices":[{"delta":{"content":"照适合自己的"}}]}\n\n',
       'data: {"choices":[{"delta":{"content":"速度练习"}}]}\n\n',
+      'data: [DONE]\n\n',
+    ];
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of sseChunks) {
+          controller.enqueue(encoder.encode(chunk));
+        }
+        controller.close();
+      },
+    });
+
+    const fetchSpy = vi.fn(async () => {
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+      });
+    });
+
+    const sources: string[] = [];
+    const partials: string[] = [];
+    const res = await extractAndTranslateVideoFrame({
+      imageDataUrl: sampleImage,
+      apiKey: 'sk-deepseek',
+      endpoint: 'https://api.deepseek.com/chat/completions',
+      model: 'deepseek-flash',
+      mode: 'translated_only',
+      sourceLanguage: 'ja',
+      targetLanguage: 'zh-CN',
+      currentSubtitle: '前の字幕',
+      onSource: (src) => sources.push(src),
+      onPartial: (text) => partials.push(text),
+      fetchImpl: fetchSpy as unknown as typeof fetch,
+    });
+
+    const [, init] = fetchSpy.mock.calls[0] as unknown as [string, RequestInit];
+    const sentBody = JSON.parse(init.body as string);
+    expect(sentBody.stream).toBe(true);
+    expect(sentBody.temperature).toBe(0);
+    expect(sentBody.response_format).toBeUndefined();
+    expect(sentBody.messages[1].content[0].text).toContain('前の字幕');
+    expect(sources).toEqual(['自分に合った早さで練習してみてください']);
+    expect(partials).toEqual(['请按', '请按照适合自己的', '请按照适合自己的速度练习']);
+    expect(res).toEqual({
+      hasText: true,
+      original: '自分に合った早さで練習してみてください',
+      translated: '请按照适合自己的速度练习',
+    });
+  });
+
+  it('short-circuits cleanly on SAME SSE response without emitting partials', async () => {
+    const encoder = new TextEncoder();
+    const sseChunks = [
+      'data: {"choices":[{"delta":{"content":"SA"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"ME"}}]}\n\n',
       'data: [DONE]\n\n',
     ];
     const stream = new ReadableStream<Uint8Array>({
@@ -390,23 +507,65 @@ describe('extractAndTranslateVideoFrame', () => {
       endpoint: 'https://api.deepseek.com/chat/completions',
       model: 'deepseek-flash',
       mode: 'translated_only',
-      sourceLanguage: 'ja',
       targetLanguage: 'zh-CN',
+      currentSubtitle: '出来れば、つま先立てずに ベタ足の状態でもできるように!!',
       onPartial: (text) => partials.push(text),
       fetchImpl: fetchSpy as unknown as typeof fetch,
     });
 
-    const [, init] = fetchSpy.mock.calls[0] as unknown as [string, RequestInit];
-    const sentBody = JSON.parse(init.body as string);
-    expect(sentBody.stream).toBe(true);
-    expect(sentBody.temperature).toBe(0);
-    expect(sentBody.response_format).toBeUndefined();
-    expect(partials).toEqual(['请按', '请按照适合自己的', '请按照适合自己的速度练习']);
+    expect(partials).toEqual([]);
     expect(res).toEqual({
       hasText: true,
-      original: '请按照适合自己的速度练习',
-      translated: '请按照适合自己的速度练习',
+      unchanged: true,
+      original: '',
+      translated: '',
     });
+  });
+
+  it('allows onSource to abort duplicate source streams before any rephrased translation emits', async () => {
+    const encoder = new TextEncoder();
+    const sseChunks = [
+      'data: {"choices":[{"delta":{"content":"S: 出来れば、つま先立てずに ベタ足の状態でもできるように!!\\nT: "}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"尽可能不踮脚尖，平脚掌状态下也能做到！！"}}]}\n\n',
+      'data: [DONE]\n\n',
+    ];
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of sseChunks) {
+          controller.enqueue(encoder.encode(chunk));
+        }
+        controller.close();
+      },
+    });
+
+    const fetchSpy = vi.fn(async () => {
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+      });
+    });
+
+    const abortController = new AbortController();
+    const partials: string[] = [];
+    const res = await extractAndTranslateVideoFrame({
+      imageDataUrl: sampleImage,
+      apiKey: 'sk-deepseek',
+      endpoint: 'https://api.deepseek.com/chat/completions',
+      model: 'deepseek-flash',
+      mode: 'translated_only',
+      targetLanguage: 'zh-CN',
+      signal: abortController.signal,
+      onSource: (src) => {
+        if (src.includes('出来れば')) {
+          abortController.abort();
+        }
+      },
+      onPartial: (text) => partials.push(text),
+      fetchImpl: fetchSpy as unknown as typeof fetch,
+    });
+
+    expect(partials).toEqual([]);
+    expect(res.hasText).toBe(false);
   });
 
   it('retries once without stream when a custom provider returns HTTP 400 mentioning stream', async () => {

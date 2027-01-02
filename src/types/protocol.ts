@@ -106,6 +106,6 @@ export type RuntimeMessage =
       hasLoadedCues?: boolean;
       detail?: string;
     }
-  | { type: 'VISION_FRAME_REQUEST'; imageDataUrl: string }
+  | { type: 'VISION_FRAME_REQUEST'; imageDataUrl: string; urgent?: boolean }
   | { type: 'CAPTURE_VISIBLE_TAB_REQUEST' }
   | { type: 'CAPTURE_REGION_UPDATED'; region: CaptureRegion };

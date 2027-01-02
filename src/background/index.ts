@@ -9,6 +9,7 @@ import {
   VISION_API_KEY_STORAGE_KEY,
 } from '../lib/constants';
 import { processCaptionWithDeepSeek, resolveNativeCcTranslator } from '../lib/deepseek';
+import type { DeepSeekProcessResult } from '../lib/deepseek';
 import { deriveNativeCcStatus } from '../lib/original-cc';
 import {
   loadCaptureRegion,
@@ -16,7 +17,12 @@ import {
   resetCaptureRegion,
   saveCaptureRegion,
 } from '../lib/storage';
-import { VisionCaptionDeduplicator, shouldEmitStreamPreview } from '../lib/video-frame';
+import {
+  TranslationCache,
+  VisionCaptionDeduplicator,
+  normalizeSubtitleForCompare,
+  shouldEmitStreamPreview,
+} from '../lib/video-frame';
 import {
   extractAndTranslateVideoFrame,
   hasUsableVisionConfig,
@@ -30,8 +36,8 @@ import type {
   SessionStatus,
 } from '../types/protocol';
 
-const MAX_CONCURRENT_VISION_REQUESTS = 2;
-const MIN_VISION_OVERLAP_GAP_MS = 500;
+const MAX_CONCURRENT_VISION_REQUESTS = 1;
+const VISION_UNCHANGED_COOLDOWN_MS = 350;
 const VISION_RATE_LIMIT_BACKOFF_MS = 2_000;
 const STREAM_UPDATE_THROTTLE_MS = 40;
 
@@ -45,17 +51,21 @@ let currentStatus: SessionStatus = {
 
 const captionState = new CaptionStateManager();
 const visionDeduplicator = new VisionCaptionDeduplicator();
+const visionTranslationCache = new TranslationCache<{ original: string; translated: string }>(120);
+const nativeTranslationCache = new TranslationCache<DeepSeekProcessResult>(120);
 
 let cachedSettings: ExtensionSettings | null = null;
 let sessionToken = 0;
 let captionSeq = 0;
 let lastRenderedCaptionSeq = 0;
 let lastRenderedPrimaryText = '';
+let lastNativeSourceKey = '';
+const activeNativeSourceKeys = new Set<string>();
 
 let activeMode: CaptionInputSource | null = null;
 const activeVisionRequests = new Map<number, AbortController>();
-let pendingVisionFrame: { tabId: number; imageDataUrl: string } | null = null;
-let lastVisionDispatchAt = 0;
+let pendingVisionFrame: { tabId: number; imageDataUrl: string; urgent: boolean } | null = null;
+let visionCooldownUntil = 0;
 let visionRateLimitUntil = 0;
 let visionDispatchTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -153,6 +163,7 @@ async function activateVideoVision(
 ): Promise<void> {
   activeMode = 'video_vision';
   visionDeduplicator.reset();
+  visionCooldownUntil = 0;
   clearVisionQueueAndAbortAll();
   lastRenderedPrimaryText = '';
 
@@ -196,9 +207,48 @@ async function processNativeCaption(
   trackLanguage?: string,
 ): Promise<void> {
   const tokenAtStart = sessionToken;
-  const seq = ++captionSeq;
   const settings = await getLatestSettings();
+  if (tokenAtStart !== sessionToken || activeTabId !== tabId) {
+    return;
+  }
+
   const modeAtCall = settings.captionMode;
+  const sourceKey = normalizeSubtitleForCompare(text);
+
+  if (sourceKey && sourceKey === lastNativeSourceKey) {
+    return;
+  }
+  if (sourceKey && activeNativeSourceKeys.has(sourceKey)) {
+    return;
+  }
+
+  const seq = ++captionSeq;
+
+  const cached = sourceKey ? nativeTranslationCache.get(text) : undefined;
+  if (cached) {
+    if (seq < lastRenderedCaptionSeq) {
+      return;
+    }
+    lastRenderedCaptionSeq = seq;
+    lastNativeSourceKey = sourceKey;
+
+    const caption = captionState.commit(text, modeAtCall, cached, Date.now());
+    lastRenderedPrimaryText = caption.primaryText;
+
+    await sendToTab(tabId, {
+      type: 'CONTENT_SHOW_CAPTION',
+      caption,
+    });
+
+    broadcastStatus({
+      active: true,
+      tabId,
+      phase: 'listening',
+      activeSource: 'native_cc',
+      message: STATUS_LISTENING,
+    });
+    return;
+  }
 
   const effectiveSourceLanguage =
     settings.sourceLanguage && settings.sourceLanguage !== 'auto'
@@ -210,78 +260,102 @@ async function processNativeCaption(
   let lastStreamSentAt = 0;
   let emittedStream = false;
 
-  const processed = await processCaptionWithDeepSeek({
-    rawText: text,
-    apiKey: translator.apiKey,
-    endpoint: translator.endpoint,
-    model: translator.model,
-    providerLabel: translator.providerLabel,
-    allowEmptyKey: translator.allowEmptyKey,
-    mode: modeAtCall,
-    sourceLanguage: effectiveSourceLanguage,
-    targetLanguage: settings.targetLanguage,
-    recentContext: captionState.getRecentContext(),
-    onPartial: (partialText) => {
-      if (tokenAtStart !== sessionToken || activeTabId !== tabId) return;
-      if (seq < lastRenderedCaptionSeq) return;
-
-      const now = Date.now();
-      if (emittedStream && now - lastStreamSentAt < STREAM_UPDATE_THROTTLE_MS) {
-        return;
-      }
-      emittedStream = true;
-      lastStreamSentAt = now;
-      lastRenderedCaptionSeq = seq;
-      lastRenderedPrimaryText = partialText;
-
-      void sendToTab(tabId, {
-        type: 'CONTENT_SHOW_CAPTION',
-        caption: {
-          id: seq,
-          timestamp: now,
-          mode: modeAtCall,
-          primaryText: partialText,
-          secondaryText: modeAtCall === 'bilingual' ? text : undefined,
-          rawText: text,
-          isFallback: false,
-        },
-      });
-    },
-  });
-
-  if (tokenAtStart !== sessionToken || activeTabId !== tabId) {
-    return;
+  if (sourceKey) {
+    activeNativeSourceKeys.add(sourceKey);
   }
 
-  // Drop out-of-order slower responses if a newer caption already rendered
-  if (seq < lastRenderedCaptionSeq) {
-    return;
+  try {
+    const processed = await processCaptionWithDeepSeek({
+      rawText: text,
+      apiKey: translator.apiKey,
+      endpoint: translator.endpoint,
+      model: translator.model,
+      providerLabel: translator.providerLabel,
+      allowEmptyKey: translator.allowEmptyKey,
+      mode: modeAtCall,
+      sourceLanguage: effectiveSourceLanguage,
+      targetLanguage: settings.targetLanguage,
+      recentContext: captionState.getRecentContext(),
+      onPartial: (partialText) => {
+        if (tokenAtStart !== sessionToken || activeTabId !== tabId) return;
+        if (seq < lastRenderedCaptionSeq) return;
+
+        const now = Date.now();
+        if (emittedStream && now - lastStreamSentAt < STREAM_UPDATE_THROTTLE_MS) {
+          return;
+        }
+        emittedStream = true;
+        lastStreamSentAt = now;
+        lastRenderedCaptionSeq = seq;
+        lastRenderedPrimaryText = partialText;
+
+        void sendToTab(tabId, {
+          type: 'CONTENT_SHOW_CAPTION',
+          caption: {
+            id: seq,
+            timestamp: now,
+            mode: modeAtCall,
+            primaryText: partialText,
+            secondaryText: modeAtCall === 'bilingual' ? text : undefined,
+            rawText: text,
+            isFallback: false,
+          },
+        });
+      },
+    });
+
+    if (tokenAtStart !== sessionToken || activeTabId !== tabId) {
+      return;
+    }
+
+    if (!processed.isFallback && sourceKey) {
+      nativeTranslationCache.set(text, processed);
+    }
+
+    // Drop out-of-order slower responses if a newer caption already rendered
+    if (seq < lastRenderedCaptionSeq) {
+      return;
+    }
+    lastRenderedCaptionSeq = seq;
+    if (sourceKey) {
+      lastNativeSourceKey = sourceKey;
+    }
+
+    const caption = captionState.commit(text, modeAtCall, processed, Date.now());
+    lastRenderedPrimaryText = caption.primaryText;
+
+    await sendToTab(tabId, {
+      type: 'CONTENT_SHOW_CAPTION',
+      caption,
+    });
+
+    broadcastStatus({
+      active: true,
+      tabId,
+      phase: 'listening',
+      activeSource: 'native_cc',
+      message: STATUS_LISTENING,
+      warning: caption.isFallback ? caption.note : undefined,
+    });
+  } finally {
+    if (sourceKey) {
+      activeNativeSourceKeys.delete(sourceKey);
+    }
   }
-  lastRenderedCaptionSeq = seq;
-
-  const caption = captionState.commit(text, modeAtCall, processed, Date.now());
-  lastRenderedPrimaryText = caption.primaryText;
-
-  await sendToTab(tabId, {
-    type: 'CONTENT_SHOW_CAPTION',
-    caption,
-  });
-
-  broadcastStatus({
-    active: true,
-    tabId,
-    phase: 'listening',
-    activeSource: 'native_cc',
-    message: STATUS_LISTENING,
-    warning: caption.isFallback ? caption.note : undefined,
-  });
 }
 
-function enqueueVisionFrame(tabId: number, imageDataUrl: string): void {
+function enqueueVisionFrame(tabId: number, imageDataUrl: string, urgent = false): void {
   if (activeTabId !== tabId || activeMode !== 'video_vision') {
     return;
   }
-  pendingVisionFrame = { tabId, imageDataUrl };
+  pendingVisionFrame = {
+    tabId,
+    imageDataUrl,
+    urgent: urgent || Boolean(pendingVisionFrame?.urgent),
+  };
+  if (urgent) {
+    visionCooldownUntil = 0;
+  }
   pumpVisionQueue();
 }
 
@@ -299,11 +373,8 @@ function pumpVisionQueue(): void {
 
   const now = Date.now();
   const rateLimitWait = Math.max(0, visionRateLimitUntil - now);
-  const overlapWait =
-    activeVisionRequests.size > 0
-      ? Math.max(0, lastVisionDispatchAt + MIN_VISION_OVERLAP_GAP_MS - now)
-      : 0;
-  const delay = Math.max(rateLimitWait, overlapWait);
+  const cooldownWait = pendingVisionFrame.urgent ? 0 : Math.max(0, visionCooldownUntil - now);
+  const delay = Math.max(rateLimitWait, cooldownWait);
 
   if (delay > 0) {
     if (visionDispatchTimer !== null) {
@@ -318,45 +389,62 @@ function pumpVisionQueue(): void {
 
   const nextFrame = pendingVisionFrame;
   pendingVisionFrame = null;
-  lastVisionDispatchAt = now;
-  void runVisionFrame(nextFrame.tabId, nextFrame.imageDataUrl);
-}
-
-async function runVisionFrame(tabId: number, imageDataUrl: string): Promise<void> {
-  if (activeTabId !== tabId || activeMode !== 'video_vision') {
-    return;
-  }
-
-  const tokenAtStart = sessionToken;
-  const settings = await getLatestSettings();
-  if (tokenAtStart !== sessionToken || activeTabId !== tabId || activeMode !== 'video_vision') {
-    return;
-  }
-
-  const configCheck = hasUsableVisionConfig(settings);
-  if (!configCheck.ok) {
-    if (currentStatus.warning !== configCheck.reason) {
-      broadcastStatus({
-        active: true,
-        tabId,
-        phase: 'vision_active',
-        activeSource: 'video_vision',
-        message: STATUS_VISION_ACTIVE,
-        warning: configCheck.reason,
-      });
-    }
-    return;
-  }
-
-  const visionMode = resolveVisionDisplayMode(settings.captionMode);
   const seq = ++captionSeq;
   const controller = new AbortController();
   activeVisionRequests.set(seq, controller);
+  void runVisionFrame(nextFrame.tabId, nextFrame.imageDataUrl, seq, controller);
+}
 
-  let lastStreamSentAt = 0;
-  let emittedStream = false;
+async function runVisionFrame(
+  tabId: number,
+  imageDataUrl: string,
+  seq: number,
+  controller: AbortController,
+): Promise<void> {
+  const tokenAtStart = sessionToken;
 
   try {
+    if (
+      controller.signal.aborted ||
+      activeTabId !== tabId ||
+      activeMode !== 'video_vision'
+    ) {
+      return;
+    }
+
+    const settings = await getLatestSettings();
+    if (
+      controller.signal.aborted ||
+      tokenAtStart !== sessionToken ||
+      activeTabId !== tabId ||
+      activeMode !== 'video_vision'
+    ) {
+      return;
+    }
+
+    const configCheck = hasUsableVisionConfig(settings);
+    if (!configCheck.ok) {
+      if (currentStatus.warning !== configCheck.reason) {
+        broadcastStatus({
+          active: true,
+          tabId,
+          phase: 'vision_active',
+          activeSource: 'video_vision',
+          message: STATUS_VISION_ACTIVE,
+          warning: configCheck.reason,
+        });
+      }
+      return;
+    }
+
+    const visionMode = resolveVisionDisplayMode(settings.captionMode);
+    const currentSubtitle = visionDeduplicator.getCurrentText();
+
+    let lastStreamSentAt = 0;
+    let emittedStream = false;
+    let suppressedBySource = false;
+    let reusedCached: { original: string; translated: string } | null = null;
+
     const result = await extractAndTranslateVideoFrame({
       imageDataUrl,
       apiKey: settings.visionApiKey,
@@ -367,8 +455,39 @@ async function runVisionFrame(tabId: number, imageDataUrl: string): Promise<void
       sourceLanguage: settings.sourceLanguage,
       targetLanguage: settings.targetLanguage,
       recentContext: captionState.getRecentContext(),
+      currentSubtitle: currentSubtitle || undefined,
       signal: controller.signal,
+      onSource: (sourceText) => {
+        if (
+          tokenAtStart !== sessionToken ||
+          activeTabId !== tabId ||
+          activeMode !== 'video_vision'
+        ) {
+          return;
+        }
+        if (seq < lastRenderedCaptionSeq) {
+          return;
+        }
+
+        if (visionDeduplicator.isSameAsCurrent(sourceText)) {
+          visionDeduplicator.touchActive();
+          suppressedBySource = true;
+          controller.abort();
+          return;
+        }
+
+        if (visionMode !== 'cleanup_only') {
+          const cached = visionTranslationCache.get(sourceText);
+          if (cached) {
+            reusedCached = { original: sourceText, translated: cached.translated };
+            controller.abort();
+          }
+        }
+      },
       onPartial: (partialText) => {
+        if (suppressedBySource || reusedCached) {
+          return;
+        }
         if (
           tokenAtStart !== sessionToken ||
           activeTabId !== tabId ||
@@ -408,11 +527,66 @@ async function runVisionFrame(tabId: number, imageDataUrl: string): Promise<void
     });
 
     if (
-      controller.signal.aborted ||
       tokenAtStart !== sessionToken ||
       activeTabId !== tabId ||
       activeMode !== 'video_vision'
     ) {
+      return;
+    }
+
+    if (suppressedBySource) {
+      visionCooldownUntil = Date.now() + VISION_UNCHANGED_COOLDOWN_MS;
+      if (currentStatus.warning) {
+        broadcastStatus({
+          active: true,
+          tabId,
+          phase: 'vision_active',
+          activeSource: 'video_vision',
+          message: STATUS_VISION_ACTIVE,
+        });
+      }
+      return;
+    }
+
+    if (reusedCached) {
+      const cachedHit: { original: string; translated: string } = reusedCached;
+      const acceptedSource = visionDeduplicator.accept(cachedHit.original);
+      if (!acceptedSource) {
+        visionCooldownUntil = Date.now() + VISION_UNCHANGED_COOLDOWN_MS;
+        return;
+      }
+
+      lastRenderedCaptionSeq = seq;
+      abortOlderVisionRequests(seq);
+
+      const caption = captionState.commit(
+        acceptedSource,
+        visionMode,
+        {
+          cleanedOriginal: acceptedSource,
+          translated: cachedHit.translated,
+          isFallback: false,
+        },
+        Date.now(),
+      );
+      lastRenderedPrimaryText = caption.primaryText;
+
+      await sendToTab(tabId, {
+        type: 'CONTENT_SHOW_CAPTION',
+        caption,
+      });
+
+      broadcastStatus({
+        active: true,
+        tabId,
+        phase: 'vision_active',
+        activeSource: 'video_vision',
+        message: STATUS_VISION_ACTIVE,
+      });
+      return;
+    }
+
+    if (controller.signal.aborted) {
       return;
     }
 
@@ -436,6 +610,21 @@ async function runVisionFrame(tabId: number, imageDataUrl: string): Promise<void
       return;
     }
 
+    if (result.unchanged) {
+      visionDeduplicator.touchActive();
+      visionCooldownUntil = Date.now() + VISION_UNCHANGED_COOLDOWN_MS;
+      if (currentStatus.warning) {
+        broadcastStatus({
+          active: true,
+          tabId,
+          phase: 'vision_active',
+          activeSource: 'video_vision',
+          message: STATUS_VISION_ACTIVE,
+        });
+      }
+      return;
+    }
+
     if (!result.hasText) {
       visionDeduplicator.recordEmpty();
       if (currentStatus.warning) {
@@ -450,12 +639,13 @@ async function runVisionFrame(tabId: number, imageDataUrl: string): Promise<void
       return;
     }
 
-    const dedupeText =
+    const sourceText =
       visionMode === 'cleanup_only'
         ? result.original
-        : result.translated || result.original;
-    const accepted = visionDeduplicator.accept(dedupeText);
+        : result.original || result.translated;
+    const accepted = visionDeduplicator.accept(sourceText);
     if (!accepted && !emittedStream) {
+      visionCooldownUntil = Date.now() + VISION_UNCHANGED_COOLDOWN_MS;
       if (currentStatus.warning) {
         broadcastStatus({
           active: true,
@@ -468,16 +658,30 @@ async function runVisionFrame(tabId: number, imageDataUrl: string): Promise<void
       return;
     }
 
-    const finalText = accepted || dedupeText;
+    const finalSource = accepted || sourceText;
+    let finalTranslated = '';
+    if (visionMode !== 'cleanup_only') {
+      const cached = visionTranslationCache.get(finalSource);
+      if (cached) {
+        finalTranslated = cached.translated;
+      } else {
+        finalTranslated = result.translated || finalSource;
+        visionTranslationCache.set(finalSource, {
+          original: finalSource,
+          translated: finalTranslated,
+        });
+      }
+    }
+
     lastRenderedCaptionSeq = seq;
     abortOlderVisionRequests(seq);
 
     const caption = captionState.commit(
-      result.original || finalText,
+      finalSource,
       visionMode,
       {
-        cleanedOriginal: result.original || finalText,
-        translated: visionMode === 'cleanup_only' ? '' : result.translated || finalText,
+        cleanedOriginal: finalSource,
+        translated: finalTranslated,
         isFallback: false,
       },
       Date.now(),
@@ -622,11 +826,16 @@ async function handleStartCapture(requestedTabId?: number): Promise<SessionStatu
   captionSeq = 0;
   lastRenderedCaptionSeq = 0;
   lastRenderedPrimaryText = '';
+  lastNativeSourceKey = '';
+  activeNativeSourceKeys.clear();
   activeMode = null;
+  visionCooldownUntil = 0;
   visionRateLimitUntil = 0;
   clearVisionQueueAndAbortAll();
   captionState.reset();
   visionDeduplicator.reset();
+  visionTranslationCache.clear();
+  nativeTranslationCache.clear();
 
   try {
     activeTabId = tabId;
@@ -661,9 +870,14 @@ async function handleStopCapture(): Promise<SessionStatus> {
   activeTabId = null;
   activeMode = null;
   lastRenderedPrimaryText = '';
+  lastNativeSourceKey = '';
+  activeNativeSourceKeys.clear();
+  visionCooldownUntil = 0;
   clearVisionQueueAndAbortAll();
   captionState.reset();
   visionDeduplicator.reset();
+  visionTranslationCache.clear();
+  nativeTranslationCache.clear();
 
   if (previousTabId !== null) {
     await sendToTab(previousTabId, { type: 'CONTENT_STOP' });
@@ -718,9 +932,16 @@ async function handleSettingsUpdated(settings: ExtensionSettings): Promise<void>
     previous.captionMode !== settings.captionMode ||
     sourceLangChanged;
 
+  if (visionConfigChanged) {
+    visionTranslationCache.clear();
+    nativeTranslationCache.clear();
+    lastNativeSourceKey = '';
+  }
+
   if (visionConfigChanged && activeMode === 'video_vision') {
     visionDeduplicator.reset();
     lastRenderedPrimaryText = '';
+    visionCooldownUntil = 0;
     visionRateLimitUntil = 0;
     clearVisionQueueAndAbortAll();
     const configCheck = hasUsableVisionConfig(settings);
@@ -802,6 +1023,7 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
       void resetCaptureRegion().then(async (region) => {
         visionDeduplicator.reset();
         lastRenderedPrimaryText = '';
+        visionCooldownUntil = 0;
         if (activeTabId !== null) {
           await sendToTab(activeTabId, {
             type: 'CONTENT_SET_CAPTURE_REGION_EDIT',
@@ -818,6 +1040,7 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
       void saveCaptureRegion(message.region).then((region) => {
         visionDeduplicator.reset();
         lastRenderedPrimaryText = '';
+        visionCooldownUntil = 0;
         sendResponse({ ok: true, region });
       });
       return true;
@@ -912,7 +1135,7 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
         return false;
       }
 
-      enqueueVisionFrame(activeTabId, message.imageDataUrl);
+      enqueueVisionFrame(activeTabId, message.imageDataUrl, Boolean(message.urgent));
       sendResponse({ ok: true });
       return false;
     }

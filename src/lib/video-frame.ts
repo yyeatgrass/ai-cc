@@ -217,13 +217,74 @@ export function hasFrameChanged(
   return stats.meanAbsDiff >= madThreshold || stats.changedCellRatio >= changedCellRatioThreshold;
 }
 
-// --- Subtitle Text Deduplication for Vision Responses ---
+// --- Subtitle Text Deduplication & Session Translation Cache ---
+
+const FUZZY_SUBTITLE_MIN_LEN = 14;
+const FUZZY_SUBTITLE_MAX_EDIT_RATIO = 0.1;
 
 export function normalizeSubtitleForCompare(text: string): string {
   return text
+    .normalize('NFKC')
     .trim()
     .toLowerCase()
     .replace(/[\s.,!?;:'"()[\]{}、。！？「」『』（）・\-–—…~`]+/g, '');
+}
+
+function boundedEditDistance(a: string, b: string, maxDist: number): number {
+  const m = a.length;
+  const n = b.length;
+  if (Math.abs(m - n) > maxDist) return maxDist + 1;
+  if (m === 0) return n;
+  if (n === 0) return m;
+
+  let prev = new Uint16Array(n + 1);
+  let curr = new Uint16Array(n + 1);
+  for (let j = 0; j <= n; j++) {
+    prev[j] = j;
+  }
+
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    let rowMin = i;
+    const chA = a.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      const cost = chA === b.charCodeAt(j - 1) ? 0 : 1;
+      const val = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      curr[j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (rowMin > maxDist) {
+      return maxDist + 1;
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+
+  return prev[n];
+}
+
+/**
+ * Returns true if two subtitle source strings represent the same burned-in subtitle,
+ * ignoring punctuation/whitespace/width differences and tolerating minor 1–2 char OCR
+ * jitter on longer subtitles while keeping short subtitles strictly exact.
+ */
+export function areSubtitlesEquivalent(a: string, b: string): boolean {
+  const keyA = normalizeSubtitleForCompare(a);
+  const keyB = normalizeSubtitleForCompare(b);
+  if (!keyA || !keyB) return false;
+  if (keyA === keyB) return true;
+
+  const minLen = Math.min(keyA.length, keyB.length);
+  if (minLen < FUZZY_SUBTITLE_MIN_LEN) {
+    return false;
+  }
+
+  const maxLen = Math.max(keyA.length, keyB.length);
+  const maxDist = Math.floor(maxLen * FUZZY_SUBTITLE_MAX_EDIT_RATIO);
+  if (maxDist < 1) return false;
+
+  return boundedEditDistance(keyA, keyB, maxDist) <= maxDist;
 }
 
 /**
@@ -243,16 +304,30 @@ export function shouldEmitStreamPreview(
 }
 
 /**
- * Suppresses consecutive identical Vision API captions while tolerating brief
- * empty-frame gaps without clearing the active subtitle prematurely.
+ * Suppresses consecutive identical (or minor OCR-jitter equivalent) Vision API source
+ * subtitles while tolerating brief empty-frame gaps without clearing the active subtitle.
  */
 export class VisionCaptionDeduplicator {
   private lastKey = '';
+  private lastText = '';
   private consecutiveEmpty = 0;
   private readonly emptyResetThreshold: number;
 
   constructor(emptyResetThreshold = 3) {
     this.emptyResetThreshold = emptyResetThreshold;
+  }
+
+  getCurrentText(): string {
+    return this.lastText;
+  }
+
+  isSameAsCurrent(sourceText: string): boolean {
+    if (!this.lastKey) return false;
+    return areSubtitlesEquivalent(sourceText, this.lastText);
+  }
+
+  touchActive(): void {
+    this.consecutiveEmpty = 0;
   }
 
   accept(originalText: string): string | null {
@@ -269,11 +344,12 @@ export class VisionCaptionDeduplicator {
     }
 
     this.consecutiveEmpty = 0;
-    if (key === this.lastKey) {
+    if (this.lastKey && areSubtitlesEquivalent(cleaned, this.lastText)) {
       return null;
     }
 
     this.lastKey = key;
+    this.lastText = cleaned;
     return cleaned;
   }
 
@@ -281,11 +357,74 @@ export class VisionCaptionDeduplicator {
     this.consecutiveEmpty++;
     if (this.consecutiveEmpty >= this.emptyResetThreshold) {
       this.lastKey = '';
+      this.lastText = '';
     }
   }
 
   reset(): void {
     this.lastKey = '';
+    this.lastText = '';
     this.consecutiveEmpty = 0;
+  }
+}
+
+/**
+ * Bounded LRU cache mapping normalized source subtitle text to its first translation,
+ * guaranteeing that repeated or re-sampled source text always reuses the same translation.
+ */
+export class TranslationCache<T> {
+  private readonly entries = new Map<string, T>();
+  private readonly maxEntries: number;
+
+  constructor(maxEntries = 100) {
+    this.maxEntries = Math.max(1, maxEntries);
+  }
+
+  get(sourceText: string): T | undefined {
+    const key = normalizeSubtitleForCompare(sourceText);
+    if (!key) return undefined;
+
+    const exact = this.entries.get(key);
+    if (exact !== undefined) {
+      this.entries.delete(key);
+      this.entries.set(key, exact);
+      return exact;
+    }
+
+    if (key.length >= FUZZY_SUBTITLE_MIN_LEN) {
+      for (const [entryKey, value] of this.entries) {
+        if (areSubtitlesEquivalent(key, entryKey)) {
+          this.entries.delete(entryKey);
+          this.entries.set(entryKey, value);
+          return value;
+        }
+      }
+    }
+
+    return undefined;
+  }
+
+  set(sourceText: string, value: T): void {
+    const key = normalizeSubtitleForCompare(sourceText);
+    if (!key) return;
+
+    if (this.entries.has(key)) {
+      this.entries.delete(key);
+    } else if (this.entries.size >= this.maxEntries) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.entries.delete(oldestKey);
+      }
+    }
+
+    this.entries.set(key, value);
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+
+  get size(): number {
+    return this.entries.size;
   }
 }

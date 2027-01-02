@@ -5,7 +5,9 @@ import {
   FRAME_DIFF_GRID_W,
   MIN_CAPTURE_REGION_HEIGHT,
   MIN_CAPTURE_REGION_WIDTH,
+  TranslationCache,
   VisionCaptionDeduplicator,
+  areSubtitlesEquivalent,
   clampCaptureRegion,
   computeFrameDifference,
   computeGrayscaleSignature,
@@ -195,5 +197,58 @@ describe('VisionCaptionDeduplicator', () => {
     );
     expect(shouldEmitStreamPreview('想', '请按照适合自己的速度来练习')).toBe(true);
     expect(shouldEmitStreamPreview('请深', '请按照适合自己的速度来练习')).toBe(true);
+  });
+
+  it('matches equivalent source subtitles across punctuation/width/minor OCR jitter without conflating short lines', () => {
+    const src = '出来れば、つま先立てずに ベタ足の状態でもできるように!!';
+    expect(
+      areSubtitlesEquivalent(src, '出来れば つま先立てずに　ベタ足の状態でもできるように！！'),
+    ).toBe(true);
+    // 1-char OCR glitch on a 25-char Japanese subtitle
+    expect(
+      areSubtitlesEquivalent(src, '出来れは、つま先立てずに ベタ足の状態でもできるように!!'),
+    ).toBe(true);
+
+    // Distinct short subtitles stay distinct
+    expect(areSubtitlesEquivalent('右足を前に出して', '左足を前に出して')).toBe(false);
+    expect(areSubtitlesEquivalent('ステップ1', 'ステップ2')).toBe(false);
+
+    const dedup = new VisionCaptionDeduplicator(3);
+    expect(dedup.accept(src)).toBe(src);
+    expect(dedup.getCurrentText()).toBe(src);
+    expect(
+      dedup.isSameAsCurrent('出来れは、つま先立てずに ベタ足の状態でもできるように！！'),
+    ).toBe(true);
+    expect(dedup.accept('出来れは、つま先立てずに ベタ足の状態でもできるように！！')).toBeNull();
+
+    // touchActive prevents empty streak from clearing active subtitle on SAME responses
+    dedup.recordEmpty();
+    dedup.recordEmpty();
+    dedup.touchActive();
+    dedup.recordEmpty();
+    expect(dedup.getCurrentText()).toBe(src);
+  });
+
+  it('reuses cached translations for identical or OCR-jittered source text with LRU eviction', () => {
+    const cache = new TranslationCache<string>(2);
+    const src1 = '出来れば、つま先立てずに ベタ足の状態でもできるように!!';
+    const tr1 = '尽量不踮脚尖，在全脚掌着地的状态下也能做到！！';
+    cache.set(src1, tr1);
+
+    // Exact & punctuation/width normalized hit
+    expect(cache.get('出来れば つま先立てずに ベタ足の状態でもできるように！！')).toBe(tr1);
+    // Minor OCR-jitter hit on long subtitle
+    expect(cache.get('出来れは、つま先立てずに ベタ足の状態でもできるように!!')).toBe(tr1);
+
+    // LRU eviction preserves recently accessed src1 over older src2
+    cache.set('次のステップに行きましょう', '我们进入下一步吧');
+    expect(cache.get(src1)).toBe(tr1);
+    cache.set('最後にリズムを合わせます', '最后来配合节奏');
+    expect(cache.size).toBe(2);
+    expect(cache.get(src1)).toBe(tr1);
+    expect(cache.get('次のステップに行きましょう')).toBeUndefined();
+
+    cache.clear();
+    expect(cache.size).toBe(0);
   });
 });
