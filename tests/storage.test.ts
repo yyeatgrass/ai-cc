@@ -117,7 +117,7 @@ describe('settings & DeepSeek API key persistence (chrome.storage.local)', () =>
     expect(cleared.deepseekApiKey).toBe('');
   });
 
-  it('sanitizes invalid sourceLanguage, mode, and fontSize values safely', () => {
+  it('sanitizes invalid sourceLanguage, mode, and fontSize values safely and normalizes sourceLanguage casing', () => {
     const sanitized = sanitizeSettings({
       deepseekApiKey: '  sk-clean  ',
       sourceLanguage: 'invalid-lang',
@@ -129,6 +129,50 @@ describe('settings & DeepSeek API key persistence (chrome.storage.local)', () =>
     expect(sanitized.sourceLanguage).toBe('auto');
     expect(sanitized.captionMode).toBe(DEFAULT_SETTINGS.captionMode);
     expect(sanitized.fontSize).toBe(36);
+
+    expect(sanitizeSettings({ sourceLanguage: 'JA' }).sourceLanguage).toBe('ja');
+    expect(sanitizeSettings({ sourceLanguage: '  En  ' }).sourceLanguage).toBe('en');
+    expect(sanitizeSettings({ sourceLanguage: 'Auto' }).sourceLanguage).toBe('auto');
+  });
+
+  it('writes sourceLanguage immediately on the same tick once settings are loaded (no extra get round-trip)', async () => {
+    const { local } = createMockLocalStorage();
+    (globalThis as { chrome?: unknown }).chrome = { storage: { local } };
+
+    await loadSettings();
+    local.get.mockClear();
+    local.set.mockClear();
+
+    const savePromise = saveSettings({ sourceLanguage: 'ko' });
+    // chrome.storage.local.set must already have been called synchronously before awaiting
+    expect(local.set).toHaveBeenCalledTimes(1);
+    expect(local.get).not.toHaveBeenCalled();
+
+    const saved = await savePromise;
+    expect(saved.sourceLanguage).toBe('ko');
+
+    const reloaded = await loadSettings();
+    expect(reloaded.sourceLanguage).toBe('ko');
+  });
+
+  it('preserves all fields across rapid concurrent saves after initial loadSettings', async () => {
+    await loadSettings();
+
+    await Promise.all([
+      saveSettings({ sourceLanguage: 'fr' }),
+      saveSettings({ targetLanguage: 'en' }),
+      saveSettings({ captionMode: 'cleanup_only' }),
+      saveApiKey('sk-after-load'),
+    ]);
+
+    const reloaded = await loadSettings();
+    expect(reloaded).toEqual({
+      deepseekApiKey: 'sk-after-load',
+      sourceLanguage: 'fr',
+      targetLanguage: 'en',
+      captionMode: 'cleanup_only',
+      fontSize: DEFAULT_SETTINGS.fontSize,
+    });
   });
 });
 

@@ -703,7 +703,8 @@ function initOverlayController(): void {
     if (!ccMonitoring) return;
 
     const video = findBestVideoElement() ?? ccObservedVideo;
-    const track = bindBestTextTrack(video);
+    const track =
+      video !== ccObservedVideo ? attachVideoForCc(video) : bindBestTextTrack(video);
     if (track) {
       ccDeduplicator.reset();
       const text = extractActiveCuesText(track);

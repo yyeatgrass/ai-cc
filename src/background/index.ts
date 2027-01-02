@@ -262,17 +262,22 @@ async function handleStopCapture(): Promise<SessionStatus> {
 }
 
 async function handleSettingsUpdated(settings: ExtensionSettings): Promise<void> {
+  const previous = cachedSettings;
   cachedSettings = settings;
 
   if (activeTabId !== null) {
-    await sendToTab(activeTabId, {
-      type: 'CONTENT_UPDATE_STYLE',
-      fontSize: settings.fontSize,
-    });
-    await sendToTab(activeTabId, {
-      type: 'CONTENT_UPDATE_SOURCE_LANGUAGE',
-      sourceLanguage: settings.sourceLanguage,
-    });
+    if (!previous || previous.fontSize !== settings.fontSize) {
+      await sendToTab(activeTabId, {
+        type: 'CONTENT_UPDATE_STYLE',
+        fontSize: settings.fontSize,
+      });
+    }
+    if (!previous || previous.sourceLanguage !== settings.sourceLanguage) {
+      await sendToTab(activeTabId, {
+        type: 'CONTENT_UPDATE_SOURCE_LANGUAGE',
+        sourceLanguage: settings.sourceLanguage,
+      });
+    }
   }
 }
 
