@@ -15,6 +15,8 @@ import {
   computeViewportCropRect,
   hasFrameChanged,
   normalizeSubtitleForCompare,
+  rectsOverlap,
+  shouldEmitStreamPreview,
 } from '../src/lib/video-frame';
 
 function makeSolidRgba(width: number, height: number, r: number, g: number, b: number): Uint8ClampedArray {
@@ -99,9 +101,26 @@ describe('capture region math & scaling', () => {
     expect(viewportCrop).toEqual({ sx: 248, sy: 415, sw: 1504, sh: 576 });
   });
 
-  it('scales large frames down to maxWidth without upscaling small frames', () => {
-    expect(computeScaledDimensions(1805, 691, 1024)).toEqual({ width: 1024, height: 392 });
-    expect(computeScaledDimensions(800, 320, 1024)).toEqual({ width: 800, height: 320 });
+  it('scales large frames down to maxWidth and maxHeight without upscaling small frames', () => {
+    expect(computeScaledDimensions(1805, 691, 1024, 1024)).toEqual({ width: 1024, height: 392 });
+    expect(computeScaledDimensions(1805, 691)).toEqual({ width: 768, height: 294 });
+    expect(computeScaledDimensions(800, 1000, 768, 480)).toEqual({ width: 384, height: 480 });
+    expect(computeScaledDimensions(640, 320, 768, 480)).toEqual({ width: 640, height: 320 });
+  });
+
+  it('detects bounding-box overlap for overlay hiding optimization', () => {
+    expect(
+      rectsOverlap(
+        { left: 100, top: 400, right: 500, bottom: 460 },
+        { left: 50, top: 200, right: 600, bottom: 420 },
+      ),
+    ).toBe(true);
+    expect(
+      rectsOverlap(
+        { left: 100, top: 10, right: 500, bottom: 80 },
+        { left: 50, top: 200, right: 600, bottom: 420 },
+      ),
+    ).toBe(false);
   });
 });
 
@@ -166,5 +185,15 @@ describe('VisionCaptionDeduplicator', () => {
     expect(dedup.accept('なかなか通えない状況の方、いらっしゃると思います')).toBe(
       'なかなか通えない状況の方、いらっしゃると思います',
     );
+  });
+
+  it('holds matching stream prefixes to prevent flicker and emits immediately on new text', () => {
+    expect(shouldEmitStreamPreview('请', '')).toBe(true);
+    expect(shouldEmitStreamPreview('请按', '请按照适合自己的速度来练习')).toBe(false);
+    expect(shouldEmitStreamPreview('请按照适合自己的速度来练习', '请按照适合自己的速度来练习')).toBe(
+      false,
+    );
+    expect(shouldEmitStreamPreview('想', '请按照适合自己的速度来练习')).toBe(true);
+    expect(shouldEmitStreamPreview('请深', '请按照适合自己的速度来练习')).toBe(true);
   });
 });

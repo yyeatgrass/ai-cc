@@ -8,9 +8,13 @@ import {
   selectBestTextTrack,
 } from '../lib/original-cc';
 import {
+  FRAME_DIFF_GRID_H,
+  FRAME_DIFF_GRID_W,
   MIN_CAPTURE_REGION_HEIGHT,
   MIN_CAPTURE_REGION_WIDTH,
+  VISION_FALLBACK_SAMPLE_INTERVAL_MS,
   VISION_JPEG_QUALITY,
+  VISION_MAX_IMAGE_HEIGHT,
   VISION_MAX_IMAGE_WIDTH,
   VISION_SAMPLE_INTERVAL_MS,
   clampCaptureRegion,
@@ -20,6 +24,7 @@ import {
   computeVideoCropRect,
   computeViewportCropRect,
   hasFrameChanged,
+  rectsOverlap,
 } from '../lib/video-frame';
 import type {
   CaptionPayload,
@@ -46,8 +51,7 @@ type ResizeHandleDir = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
 function initOverlayController(): void {
   const HOST_ID = AI_CC_HOST_ID;
   const STALE_CAPTION_MS = 12_000;
-  const DOM_OBSERVER_DEBOUNCE_MS = 180;
-  const COALESCE_RETRY_DELAY_MS = 250;
+  const DOM_OBSERVER_DEBOUNCE_MS = 50;
 
   let hostEl: HTMLDivElement | null = null;
   let shadowRoot: ShadowRoot | null = null;
@@ -86,13 +90,14 @@ function initOverlayController(): void {
   let captureRegion: CaptureRegion = { ...DEFAULT_CAPTURE_REGION };
   let captureRegionEditing = false;
   let visionIntervalId: number | null = null;
-  let visionCoalesceTimerId: number | null = null;
-  let visionInFlight = false;
-  let visionPendingCoalesce = false;
+  let visionCapturing = false;
   let lastFrameSignature: Uint8Array | null = null;
   let taintedVideoSrc: string | null = null;
+  let lastVisibleTabCaptureAt = 0;
+  let visionEventVideo: HTMLVideoElement | null = null;
 
-  // Reusable offscreen canvas for clean color JPEG frame capture
+  // Reusable offscreen canvases: tiny 64x32 diff canvas (~0.2ms readback) + color JPEG frame canvas
+  let diffCanvas: HTMLCanvasElement | null = null;
   let frameCanvas: HTMLCanvasElement | null = null;
 
   function findBestVideoElement(): HTMLVideoElement | null {
@@ -806,9 +811,20 @@ function initOverlayController(): void {
     );
     if (!crop) return null;
 
-    // Temporarily hide BOTH the caption overlay box and the capture region box
-    // so Vision API never reads our own overlay captions or dashed border back.
-    const hidCaptionBox = Boolean(boxEl && !boxEl.classList.contains('hidden'));
+    const overlay = computeRegionOverlayRect(vRect, captureRegion);
+    const captureBounds = {
+      left: overlay.left,
+      top: overlay.top,
+      right: overlay.left + overlay.width,
+      bottom: overlay.top + overlay.height,
+    };
+
+    // Hide our own overlay boxes ONLY when they actually overlap the capture region
+    const hidCaptionBox = Boolean(
+      boxEl &&
+        !boxEl.classList.contains('hidden') &&
+        rectsOverlap(boxEl.getBoundingClientRect(), captureBounds),
+    );
     const hidRegionBox = Boolean(
       captureRegionEl && !captureRegionEl.classList.contains('hidden'),
     );
@@ -847,7 +863,12 @@ function initOverlayController(): void {
     const safeSw = Math.min(img.width - safeSx, Math.max(1, crop.sw));
     const safeSh = Math.min(img.height - safeSy, Math.max(1, crop.sh));
 
-    const scaled = computeScaledDimensions(safeSw, safeSh, VISION_MAX_IMAGE_WIDTH);
+    const scaled = computeScaledDimensions(
+      safeSw,
+      safeSh,
+      VISION_MAX_IMAGE_WIDTH,
+      VISION_MAX_IMAGE_HEIGHT,
+    );
     frameCanvas = ensureCanvas(frameCanvas, scaled.width, scaled.height);
     const ctx = frameCanvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) return null;
@@ -858,97 +879,168 @@ function initOverlayController(): void {
     return { canvas: frameCanvas, width: scaled.width, height: scaled.height };
   }
 
-  async function captureColorSubtitleRegion(
+  function tryDirectVideoDiffAndCapture(
     video: HTMLVideoElement,
-  ): Promise<{ canvas: HTMLCanvasElement; width: number; height: number } | null> {
+    forceCapture: boolean,
+  ): { status: 'tainted' } | { status: 'unchanged' } | { status: 'captured'; imageDataUrl: string } | { status: 'skip' } {
     const videoKey = video.currentSrc || video.src || '__inline__';
-    const canTryDirectDraw =
-      taintedVideoSrc !== videoKey && video.videoWidth > 0 && video.videoHeight > 0;
-
-    if (canTryDirectDraw) {
-      const crop = computeVideoCropRect(video.videoWidth, video.videoHeight, captureRegion);
-      const scaled = computeScaledDimensions(crop.sw, crop.sh, VISION_MAX_IMAGE_WIDTH);
-      frameCanvas = ensureCanvas(frameCanvas, scaled.width, scaled.height);
-      const ctx = frameCanvas.getContext('2d', { willReadFrequently: true });
-      if (ctx) {
-        try {
-          ctx.imageSmoothingEnabled = true;
-          ctx.imageSmoothingQuality = 'high';
-          ctx.drawImage(
-            video,
-            crop.sx,
-            crop.sy,
-            crop.sw,
-            crop.sh,
-            0,
-            0,
-            scaled.width,
-            scaled.height,
-          );
-          // Probe pixel read to detect cross-origin canvas taint immediately
-          ctx.getImageData(0, 0, 1, 1);
-          return { canvas: frameCanvas, width: scaled.width, height: scaled.height };
-        } catch (err) {
-          if (err instanceof DOMException && err.name === 'SecurityError') {
-            taintedVideoSrc = videoKey;
-          } else {
-            return null;
-          }
-        }
-      }
+    if (taintedVideoSrc === videoKey || video.videoWidth <= 0 || video.videoHeight <= 0) {
+      return { status: 'tainted' };
     }
 
-    return captureRegionViaVisibleTab(video);
+    const crop = computeVideoCropRect(video.videoWidth, video.videoHeight, captureRegion);
+
+    // Fast path: draw directly into a tiny 64x32 diff canvas (~8 KB readback, <0.5ms)
+    diffCanvas = ensureCanvas(diffCanvas, FRAME_DIFF_GRID_W, FRAME_DIFF_GRID_H);
+    const diffCtx = diffCanvas.getContext('2d', { willReadFrequently: true });
+    if (!diffCtx) return { status: 'skip' };
+
+    let sig: Uint8Array;
+    try {
+      diffCtx.imageSmoothingEnabled = true;
+      diffCtx.drawImage(
+        video,
+        crop.sx,
+        crop.sy,
+        crop.sw,
+        crop.sh,
+        0,
+        0,
+        FRAME_DIFF_GRID_W,
+        FRAME_DIFF_GRID_H,
+      );
+      const diffData = diffCtx.getImageData(0, 0, FRAME_DIFF_GRID_W, FRAME_DIFF_GRID_H);
+      sig = computeGrayscaleSignature(
+        diffData.data,
+        FRAME_DIFF_GRID_W,
+        FRAME_DIFF_GRID_H,
+        FRAME_DIFF_GRID_W,
+        FRAME_DIFF_GRID_H,
+      );
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'SecurityError') {
+        taintedVideoSrc = videoKey;
+        return { status: 'tainted' };
+      }
+      return { status: 'skip' };
+    }
+
+    if (!forceCapture && !hasFrameChanged(lastFrameSignature, sig)) {
+      return { status: 'unchanged' };
+    }
+    lastFrameSignature = sig;
+
+    const scaled = computeScaledDimensions(
+      crop.sw,
+      crop.sh,
+      VISION_MAX_IMAGE_WIDTH,
+      VISION_MAX_IMAGE_HEIGHT,
+    );
+    frameCanvas = ensureCanvas(frameCanvas, scaled.width, scaled.height);
+    const ctx = frameCanvas.getContext('2d');
+    if (!ctx) return { status: 'skip' };
+
+    try {
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(
+        video,
+        crop.sx,
+        crop.sy,
+        crop.sw,
+        crop.sh,
+        0,
+        0,
+        scaled.width,
+        scaled.height,
+      );
+      const imageDataUrl = frameCanvas.toDataURL('image/jpeg', VISION_JPEG_QUALITY);
+      return { status: 'captured', imageDataUrl };
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'SecurityError') {
+        taintedVideoSrc = videoKey;
+        return { status: 'tainted' };
+      }
+      return { status: 'skip' };
+    }
+  }
+
+  const handleVideoInstantCapture = (): void => {
+    if (!visionEnabled || captureRegionEditing) return;
+    lastFrameSignature = null;
+    void captureAndSendVisionFrame(true);
+  };
+
+  function bindVisionVideoEvents(video: HTMLVideoElement | null): void {
+    if (video === visionEventVideo) return;
+    if (visionEventVideo) {
+      visionEventVideo.removeEventListener('seeked', handleVideoInstantCapture);
+      visionEventVideo.removeEventListener('playing', handleVideoInstantCapture);
+      visionEventVideo = null;
+    }
+    if (video) {
+      visionEventVideo = video;
+      video.addEventListener('seeked', handleVideoInstantCapture, { passive: true });
+      video.addEventListener('playing', handleVideoInstantCapture, { passive: true });
+    }
   }
 
   async function captureAndSendVisionFrame(forceCapture = false): Promise<void> {
-    if (!visionEnabled || captureRegionEditing) return;
-
-    if (visionInFlight) {
-      visionPendingCoalesce = true;
-      return;
-    }
+    if (!visionEnabled || captureRegionEditing || visionCapturing) return;
 
     const video = findBestVideoElement();
     if (!video || video.readyState < 2) return;
+    bindVisionVideoEvents(video);
     if (!forceCapture && (video.paused || video.ended)) return;
 
-    visionInFlight = true;
-    visionPendingCoalesce = false;
+    visionCapturing = true;
     try {
-      const captured = await captureColorSubtitleRegion(video);
-      if (!captured || !visionEnabled) return;
+      const direct = tryDirectVideoDiffAndCapture(video, forceCapture);
+      let imageDataUrl: string | null = null;
 
-      const ctx = captured.canvas.getContext('2d', { willReadFrequently: true });
-      if (!ctx) return;
-
-      const imageData = ctx.getImageData(0, 0, captured.width, captured.height);
-      const sig = computeGrayscaleSignature(imageData.data, captured.width, captured.height);
-
-      if (!forceCapture && !hasFrameChanged(lastFrameSignature, sig)) {
+      if (direct.status === 'captured') {
+        imageDataUrl = direct.imageDataUrl;
+      } else if (direct.status === 'unchanged' || direct.status === 'skip') {
         return;
-      }
-      lastFrameSignature = sig;
-
-      const imageDataUrl = captured.canvas.toDataURL('image/jpeg', VISION_JPEG_QUALITY);
-      await chrome.runtime.sendMessage({
-        type: 'VISION_FRAME_REQUEST',
-        imageDataUrl,
-      } satisfies RuntimeMessage);
-    } catch {
-      // Ignore transient capture or messaging errors
-    } finally {
-      visionInFlight = false;
-      if (visionPendingCoalesce && visionEnabled && !captureRegionEditing) {
-        visionPendingCoalesce = false;
-        if (visionCoalesceTimerId !== null) {
-          window.clearTimeout(visionCoalesceTimerId);
+      } else {
+        // Cross-origin / DRM video fallback via captureVisibleTab (respect Chrome's ~2/sec quota)
+        const now = Date.now();
+        if (!forceCapture && now - lastVisibleTabCaptureAt < VISION_FALLBACK_SAMPLE_INTERVAL_MS) {
+          return;
         }
-        visionCoalesceTimerId = window.setTimeout(() => {
-          visionCoalesceTimerId = null;
-          void captureAndSendVisionFrame(false);
-        }, COALESCE_RETRY_DELAY_MS);
+        lastVisibleTabCaptureAt = now;
+
+        const captured = await captureRegionViaVisibleTab(video);
+        if (!captured || !visionEnabled) return;
+
+        const ctx = captured.canvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) return;
+
+        const imageData = ctx.getImageData(0, 0, captured.width, captured.height);
+        const sig = computeGrayscaleSignature(imageData.data, captured.width, captured.height);
+
+        if (!forceCapture && !hasFrameChanged(lastFrameSignature, sig)) {
+          return;
+        }
+        lastFrameSignature = sig;
+        imageDataUrl = captured.canvas.toDataURL('image/jpeg', VISION_JPEG_QUALITY);
       }
+
+      if (!imageDataUrl || !visionEnabled) return;
+
+      // Non-blocking dispatch: background acknowledges immediately and manages pipelining/coalescing
+      chrome.runtime
+        .sendMessage({
+          type: 'VISION_FRAME_REQUEST',
+          imageDataUrl,
+        } satisfies RuntimeMessage)
+        .catch(() => {
+          // Background worker may be waking
+        });
+    } catch {
+      // Ignore transient capture errors
+    } finally {
+      visionCapturing = false;
     }
   }
 
@@ -963,7 +1055,7 @@ function initOverlayController(): void {
     visionEnabled = true;
     updateToolbarVisibility();
 
-    // Attempt an immediate capture right away, then sample every ~1000ms while playing
+    // Attempt an immediate capture right away, then poll rapidly (300ms direct / 550ms fallback)
     void captureAndSendVisionFrame(true);
     visionIntervalId = window.setInterval(() => {
       void captureAndSendVisionFrame(false);
@@ -972,16 +1064,12 @@ function initOverlayController(): void {
 
   function stopVisionLoop(): void {
     visionEnabled = false;
-    visionInFlight = false;
-    visionPendingCoalesce = false;
+    visionCapturing = false;
     lastFrameSignature = null;
+    bindVisionVideoEvents(null);
     if (visionIntervalId !== null) {
       window.clearInterval(visionIntervalId);
       visionIntervalId = null;
-    }
-    if (visionCoalesceTimerId !== null) {
-      window.clearTimeout(visionCoalesceTimerId);
-      visionCoalesceTimerId = null;
     }
     updateToolbarVisibility();
   }

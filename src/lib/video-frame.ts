@@ -2,9 +2,11 @@ import type { CaptureRegion } from '../types/protocol';
 import { DEFAULT_CAPTURE_REGION } from './constants';
 import type { RectLike } from './original-cc';
 
-export const VISION_SAMPLE_INTERVAL_MS = 1000;
-export const VISION_MAX_IMAGE_WIDTH = 1024;
-export const VISION_JPEG_QUALITY = 0.82;
+export const VISION_SAMPLE_INTERVAL_MS = 300;
+export const VISION_FALLBACK_SAMPLE_INTERVAL_MS = 550;
+export const VISION_MAX_IMAGE_WIDTH = 768;
+export const VISION_MAX_IMAGE_HEIGHT = 480;
+export const VISION_JPEG_QUALITY = 0.72;
 export const MIN_CAPTURE_REGION_WIDTH = 0.12;
 export const MIN_CAPTURE_REGION_HEIGHT = 0.06;
 
@@ -117,24 +119,32 @@ export function computeViewportCropRect(
 }
 
 /**
- * Downscales large frames cleanly to at most `maxWidth` while preserving aspect ratio.
- * Never upscales smaller crops unnecessarily.
+ * Downscales large frames cleanly to at most `maxWidth` x `maxHeight` while preserving
+ * aspect ratio. Never upscales smaller crops unnecessarily.
  */
 export function computeScaledDimensions(
   width: number,
   height: number,
   maxWidth = VISION_MAX_IMAGE_WIDTH,
+  maxHeight = VISION_MAX_IMAGE_HEIGHT,
 ): { width: number; height: number } {
   const w = Math.max(1, Math.round(width));
   const h = Math.max(1, Math.round(height));
-  if (w <= maxWidth) {
+  const scale = Math.min(1, maxWidth / w, maxHeight / h);
+  if (scale >= 1) {
     return { width: w, height: h };
   }
-  const scale = maxWidth / w;
   return {
-    width: maxWidth,
+    width: Math.max(1, Math.round(w * scale)),
     height: Math.max(1, Math.round(h * scale)),
   };
+}
+
+export function rectsOverlap(
+  a: { left: number; top: number; right: number; bottom: number },
+  b: { left: number; top: number; right: number; bottom: number },
+): boolean {
+  return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
 }
 
 // --- Fast Downscaled Grayscale Frame Change Detection ---
@@ -214,6 +224,22 @@ export function normalizeSubtitleForCompare(text: string): string {
     .trim()
     .toLowerCase()
     .replace(/[\s.,!?;:'"()[\]{}、。！？「」『』（）・\-–—…~`]+/g, '');
+}
+
+/**
+ * Prevents flickering when a moving video background triggers a Vision API call for a
+ * subtitle that is already on screen: hold partial streamed updates while they remain a
+ * prefix of the currently displayed subtitle, and emit immediately as soon as text diverges.
+ */
+export function shouldEmitStreamPreview(
+  partialText: string,
+  previousDisplayedText: string,
+): boolean {
+  const partialKey = normalizeSubtitleForCompare(partialText);
+  if (!partialKey) return false;
+  const previousKey = normalizeSubtitleForCompare(previousDisplayedText);
+  if (!previousKey) return true;
+  return !previousKey.startsWith(partialKey);
 }
 
 /**

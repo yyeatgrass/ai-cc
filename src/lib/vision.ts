@@ -4,6 +4,12 @@ import {
   getLanguagePromptName,
   getSourceLanguagePromptName,
 } from './constants';
+import {
+  extractPartialJsonStringField,
+  isEventStreamResponse,
+  readOpenAiChatStream,
+  shouldRetryWithoutStream,
+} from './sse';
 
 export interface VisionExtractInput {
   imageDataUrl: string;
@@ -16,6 +22,9 @@ export interface VisionExtractInput {
   sourceLanguage?: string;
   recentContext?: string[];
   imageDetail?: 'low' | 'high' | 'auto';
+  stream?: boolean;
+  onPartial?: (partialText: string) => void;
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }
@@ -26,6 +35,7 @@ export interface VisionExtractResult {
   translated: string;
   error?: string;
   isMissingKey?: boolean;
+  isRateLimited?: boolean;
 }
 
 interface VisionChatCompletionResponse {
@@ -44,10 +54,12 @@ const VALID_ENDPOINT_RE = /^https?:\/\/\S+$/i;
 
 const NON_SUBTITLE_NOISE_PATTERNS: readonly RegExp[] = [
   /^\d{1,2}:\d{2}(?::\d{2})?(?:\s*\/\s*\d{1,2}:\d{2}(?::\d{2})?)?$/,
-  /^(?:none|null|n\/a|no text|no subtitle|no captions?)$/i,
+  /^(?:none|null|n\/a|no text|no subtitle|no captions?)\.?$/i,
   /^\[(?:no text|none|music|silence|applause|blank_audio)\]$/i,
-  /^[.\s,!?…\-–—♪♫]+$/,
+  /^[.\s,!?…\-–—♪♫"']+$/,
 ];
+
+const EMPTY_SENTINELS = ['NONE', 'NULL', 'N/A', 'NO TEXT', 'NO SUBTITLE', 'NO CAPTIONS'];
 
 export function isLocalVisionEndpoint(endpoint: string): boolean {
   return LOCAL_ENDPOINT_RE.test(endpoint.trim());
@@ -91,39 +103,47 @@ export function buildVisionSystemPrompt(
   const sourceCode = sourceLanguage?.trim();
   const sourceHint =
     sourceName && sourceCode
-      ? `The burned-in subtitle language is ${sourceName} (${sourceCode}).`
+      ? `Burned-in subtitle language: ${sourceName} (${sourceCode}).`
       : undefined;
 
-  const commonRules = [
-    'You are a real-time video subtitle OCR and translation assistant.',
-    sourceHint,
-    'Read ONLY burned-in subtitle or caption text visible in the cropped video frame.',
-    'STRICTLY ignore background scenery, signs, clothing text, channel logos, watermarks, timestamps or clocks (such as "1:13" or "00:42"), and video player UI controls.',
-    'If no subtitle/caption text is visible in the frame, respond strictly with JSON: {"has_text": false, "original": "", "translated": ""}.',
-    'Do not repeat previous context and do not add commentary or markdown.',
-  ].filter(Boolean);
+  const ignoreRule =
+    'Read ONLY burned-in subtitle text. Ignore signs, logos, watermarks, timestamps/clocks, and UI controls.';
 
   if (mode === 'cleanup_only') {
     return [
-      ...commonRules,
-      'Transcribe and cleanly punctuate the subtitle in its original language without translating.',
-      'Respond strictly as JSON: {"has_text": true, "original": "..."} (or has_text: false when absent).',
-    ].join(' ');
+      'Real-time video subtitle OCR.',
+      sourceHint,
+      ignoreRule,
+      'Reply ONLY with the cleanly punctuated subtitle in its original language without translating (no JSON, no quotes, no commentary).',
+      'If no subtitle is visible, reply ONLY: NONE',
+    ]
+      .filter(Boolean)
+      .join(' ');
   }
 
   if (mode === 'translated_only') {
     return [
-      ...commonRules,
-      `Transcribe the subtitle in "original" and translate it naturally and concisely${sourceName ? ` from ${sourceName}` : ''} into ${targetName} (${targetLanguage}) in "translated".`,
-      'Respond strictly as JSON: {"has_text": true, "original": "...", "translated": "..."}.',
-    ].join(' ');
+      'Real-time video subtitle OCR and translator.',
+      sourceHint,
+      ignoreRule,
+      `Translate the subtitle naturally and concisely${sourceName ? ` from ${sourceName}` : ''} into ${targetName} (${targetLanguage}).`,
+      'Reply ONLY with the translation (no original text, no JSON, no quotes, no commentary).',
+      'If no subtitle is visible, reply ONLY: NONE',
+    ]
+      .filter(Boolean)
+      .join(' ');
   }
 
   return [
-    ...commonRules,
-    `Transcribe the subtitle cleanly in "original" and translate it naturally and concisely${sourceName ? ` from ${sourceName}` : ''} into ${targetName} (${targetLanguage}) in "translated".`,
-    'Respond strictly as JSON: {"has_text": true, "original": "...", "translated": "..."}.',
-  ].join(' ');
+    'Real-time video subtitle OCR and translator.',
+    sourceHint,
+    ignoreRule,
+    `Transcribe the subtitle in "original" and translate naturally${sourceName ? ` from ${sourceName}` : ''} into ${targetName} (${targetLanguage}) in "translated".`,
+    'If no subtitle is visible, reply strictly as JSON: {"has_text": false, "original": "", "translated": ""}.',
+    'Otherwise reply strictly as JSON: {"has_text": true, "original": "...", "translated": "..."}.',
+  ]
+    .filter(Boolean)
+    .join(' ');
 }
 
 export function buildVisionUserText(recentContext?: string[]): string {
@@ -133,14 +153,13 @@ export function buildVisionUserText(recentContext?: string[]): string {
     .filter(Boolean);
 
   if (contextLines.length === 0) {
-    return 'Extract any burned-in subtitle text from this cropped video frame and return strict JSON.';
+    return 'Read the burned-in subtitle in this frame.';
   }
 
   return [
-    'Recent subtitles (for continuity only — do NOT repeat them unless still shown in this frame):',
+    'Recent subtitles (context only; do not repeat unless shown):',
     ...contextLines.map((line) => `- ${line}`),
-    '',
-    'Extract any burned-in subtitle text from this cropped video frame and return strict JSON.',
+    'Read the burned-in subtitle in this frame.',
   ].join('\n');
 }
 
@@ -150,8 +169,21 @@ function stripCodeFences(content: string): string {
   return fenceMatch ? fenceMatch[1].trim() : trimmed;
 }
 
+function stripOuterQuotes(text: string): string {
+  const trimmed = text.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+      (trimmed.startsWith('“') && trimmed.endsWith('”')))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 function cleanExtractedText(raw: string): string {
-  const normalized = raw.replace(/\s+/g, ' ').trim();
+  const normalized = stripOuterQuotes(raw.replace(/\s+/g, ' ').trim());
   if (!normalized) return '';
   for (const pattern of NON_SUBTITLE_NOISE_PATTERNS) {
     if (pattern.test(normalized)) {
@@ -159,6 +191,44 @@ function cleanExtractedText(raw: string): string {
     }
   }
   return normalized;
+}
+
+function isPotentialEmptySentinel(text: string): boolean {
+  const upper = text.trim().toUpperCase().replace(/[.!?]+$/, '');
+  if (!upper) return true;
+  return EMPTY_SENTINELS.some((sentinel) => sentinel.startsWith(upper) || upper === sentinel);
+}
+
+/**
+ * Extracts safe displayable preview text while a Vision API response is still streaming.
+ * Suppresses sentinel prefixes (`N`, `NO`, `NONE`), timestamps, and raw JSON syntax.
+ */
+export function extractVisionStreamPreview(accumulated: string, mode: CaptionMode): string {
+  const trimmed = accumulated.trimStart();
+  if (!trimmed) return '';
+
+  if (trimmed.startsWith('{') || trimmed.startsWith('```')) {
+    if (/"has_?text"\s*:\s*false/i.test(trimmed)) {
+      return '';
+    }
+    const keys =
+      mode === 'cleanup_only'
+        ? ['original', 'cleaned', 'subtitle', 'text']
+        : ['translated', 'translation', 'target'];
+    const partialField = extractPartialJsonStringField(trimmed, keys);
+    if (!partialField || isPotentialEmptySentinel(partialField)) {
+      return '';
+    }
+    return cleanExtractedText(partialField);
+  }
+
+  // Strip a single leading quote while streaming so partial output doesn't show `"`
+  const unquoted = trimmed.replace(/^["'“]+/, '').replace(/["'”]+$/, '');
+  const collapsed = unquoted.replace(/\s+/g, ' ').trim();
+  if (!collapsed || isPotentialEmptySentinel(collapsed)) {
+    return '';
+  }
+  return cleanExtractedText(collapsed);
 }
 
 function readStringField(obj: Record<string, unknown>, keys: string[]): string {
@@ -264,7 +334,7 @@ export function parseVisionResponseContent(
     };
   }
 
-  // Plain-text fallback when a custom model ignores JSON formatting
+  // Direct plain-text response (primary path for translated_only and cleanup_only)
   const cleanedLines = stripped
     .split(/\r?\n/)
     .map((l) => cleanExtractedText(l))
@@ -303,7 +373,8 @@ function shouldRetryWithoutResponseFormat(status: number, detail: string): boole
 
 /**
  * Calls an OpenAI-compatible Vision Chat Completions endpoint in a single multimodal call
- * to extract burned-in subtitle text and translate it. Never throws.
+ * (with SSE streaming for lowest time-to-first-token) to extract and translate burned-in
+ * video subtitles. Never throws.
  */
 export async function extractAndTranslateVideoFrame(
   input: VisionExtractInput,
@@ -332,9 +403,20 @@ export async function extractAndTranslateVideoFrame(
   }
 
   const fetchFn = input.fetchImpl ?? fetch;
-  const timeoutMs = input.timeoutMs ?? 15_000;
+  const timeoutMs = input.timeoutMs ?? 12_000;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  const onExternalAbort = (): void => {
+    controller.abort();
+  };
+  if (input.signal) {
+    if (input.signal.aborted) {
+      clearTimeout(timer);
+      return { hasText: false, original: '', translated: '' };
+    }
+    input.signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -363,15 +445,25 @@ export async function extractAndTranslateVideoFrame(
     },
   ];
 
-  const sendRequest = async (includeResponseFormat: boolean): Promise<Response> => {
+  const wantsJsonFormat = input.mode === 'bilingual';
+  const wantsStream = input.stream !== false;
+  const maxTokens = input.mode === 'bilingual' ? 200 : 120;
+
+  const sendRequest = async (opts: {
+    includeResponseFormat: boolean;
+    stream: boolean;
+  }): Promise<Response> => {
     const payload: Record<string, unknown> = {
       model,
-      temperature: 0.1,
-      max_tokens: 300,
+      temperature: 0,
+      max_tokens: maxTokens,
       messages: baseMessages,
     };
-    if (includeResponseFormat) {
+    if (opts.includeResponseFormat) {
       payload.response_format = { type: 'json_object' };
+    }
+    if (opts.stream) {
+      payload.stream = true;
     }
     return fetchFn(endpoint, {
       method: 'POST',
@@ -382,7 +474,9 @@ export async function extractAndTranslateVideoFrame(
   };
 
   try {
-    let response = await sendRequest(true);
+    let includeResponseFormat = wantsJsonFormat;
+    let useStream = wantsStream;
+    let response = await sendRequest({ includeResponseFormat, stream: useStream });
 
     if (!response.ok) {
       let detail = `HTTP ${response.status}`;
@@ -399,8 +493,15 @@ export async function extractAndTranslateVideoFrame(
         }
       }
 
-      if (shouldRetryWithoutResponseFormat(response.status, `${detail} ${rawErrorBody}`)) {
-        response = await sendRequest(false);
+      const combinedErr = `${detail} ${rawErrorBody}`;
+      const retryNoFormat =
+        includeResponseFormat && shouldRetryWithoutResponseFormat(response.status, combinedErr);
+      const retryNoStream = useStream && shouldRetryWithoutStream(response.status, combinedErr);
+
+      if (retryNoFormat || retryNoStream) {
+        if (retryNoFormat) includeResponseFormat = false;
+        if (retryNoStream) useStream = false;
+        response = await sendRequest({ includeResponseFormat, stream: useStream });
         if (!response.ok) {
           let retryDetail = `HTTP ${response.status}`;
           try {
@@ -416,6 +517,7 @@ export async function extractAndTranslateVideoFrame(
             original: '',
             translated: '',
             error: `Vision API error (${retryDetail})`,
+            isRateLimited: response.status === 429,
           };
         }
       } else {
@@ -425,12 +527,27 @@ export async function extractAndTranslateVideoFrame(
           original: '',
           translated: '',
           error: `${rateLimitHint}Vision API error (${detail})`,
+          isRateLimited: response.status === 429,
         };
       }
     }
 
-    const data = (await response.json()) as VisionChatCompletionResponse;
-    const rawContent = extractMessageContentString(data?.choices?.[0]?.message?.content);
+    let rawContent = '';
+    if (isEventStreamResponse(response)) {
+      let lastPreview = '';
+      rawContent = await readOpenAiChatStream(response, (accumulated) => {
+        if (!input.onPartial) return;
+        const preview = extractVisionStreamPreview(accumulated, input.mode);
+        if (preview && preview !== lastPreview) {
+          lastPreview = preview;
+          input.onPartial(preview);
+        }
+      });
+    } else {
+      const data = (await response.json()) as VisionChatCompletionResponse;
+      rawContent = extractMessageContentString(data?.choices?.[0]?.message?.content);
+    }
+
     if (!rawContent.trim()) {
       return { hasText: false, original: '', translated: '' };
     }
@@ -442,6 +559,9 @@ export async function extractAndTranslateVideoFrame(
       translated: parsed.translated,
     };
   } catch (err) {
+    if (input.signal?.aborted) {
+      return { hasText: false, original: '', translated: '' };
+    }
     const isAbort = err instanceof Error && err.name === 'AbortError';
     const reason = isAbort
       ? 'request timed out'
@@ -456,5 +576,8 @@ export async function extractAndTranslateVideoFrame(
     };
   } finally {
     clearTimeout(timer);
+    if (input.signal) {
+      input.signal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }

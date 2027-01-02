@@ -57,7 +57,7 @@ describe('DeepSeek prompt builders & response parser', () => {
     expect(buildDeepSeekSystemPrompt('bilingual', 'zh-CN')).toContain('"translated"');
     expect(buildDeepSeekSystemPrompt('bilingual', 'zh-CN')).toContain('closed-caption snippet');
     expect(buildDeepSeekSystemPrompt('translated_only', 'ja')).toContain('Japanese');
-    expect(buildDeepSeekSystemPrompt('cleanup_only', 'zh-CN')).toContain('"cleaned"');
+    expect(buildDeepSeekSystemPrompt('cleanup_only', 'zh-CN')).toContain('cleaned caption text');
 
     const withSource = buildDeepSeekSystemPrompt('bilingual', 'zh-CN', 'ja');
     expect(withSource).toContain('Japanese (ja)');
@@ -262,5 +262,51 @@ describe('processCaptionWithDeepSeek', () => {
     expect(res.cleanedOriginal).toBe('offline caption line');
     expect(res.note).toContain('Native CC');
     expect(res.note).toContain('Failed to fetch');
+  });
+
+  it('streams Native CC translated_only responses incrementally via SSE onPartial', async () => {
+    const encoder = new TextEncoder();
+    const sseChunks = [
+      'data: {"choices":[{"delta":{"content":"欢迎"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"观看演示！"}}]}\n\n',
+      'data: [DONE]\n\n',
+    ];
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of sseChunks) {
+          controller.enqueue(encoder.encode(chunk));
+        }
+        controller.close();
+      },
+    });
+
+    const fetchSpy = vi.fn(async () => {
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    });
+
+    const partials: string[] = [];
+    const res = await processCaptionWithDeepSeek({
+      rawText: 'welcome to the demo',
+      apiKey: 'sk-test',
+      mode: 'translated_only',
+      targetLanguage: 'zh-CN',
+      onPartial: (p) => partials.push(p),
+      fetchImpl: fetchSpy as unknown as typeof fetch,
+    });
+
+    const [, init] = fetchSpy.mock.calls[0] as unknown as [string, RequestInit];
+    const body = JSON.parse(init.body as string);
+    expect(body.stream).toBe(true);
+    expect(body.temperature).toBe(0);
+    expect(body.response_format).toBeUndefined();
+    expect(partials).toEqual(['欢迎', '欢迎观看演示！']);
+    expect(res).toEqual({
+      cleanedOriginal: 'welcome to the demo',
+      translated: '欢迎观看演示！',
+      isFallback: false,
+    });
   });
 });
